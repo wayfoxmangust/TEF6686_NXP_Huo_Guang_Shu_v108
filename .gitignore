@@ -1,0 +1,19 @@
+# PlatformIO — сборка, пакеты, кэш
+.pio/
+.pioenvs/
+.piolibdeps/
+.clang_complete
+.gcc-flags.json
+
+# Конфиг подсказок VS Code (генерируется автоматически)
+.vscode/c_cpp_properties.json
+.vscode/extensions.json
+.vscode/*.launch.json
+
+# Прочий мусор редактора
+.vscode/ipch/
+*.code-workspace
+
+# Системные файлы
+.DS_Store
+Thumbs.db
