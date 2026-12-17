@@ -206,7 +206,6 @@ void deleteCurrent() {                   // двойное короткое в l
   int n = *curN();
   if (!n) { drawMsg("list empty"); return; }
   int* idx = curIdx();
-  uint32_t f = curList()[*idx];
   for (int k = *idx; k < n - 1; k++) curList()[k] = curList()[k + 1];
   (*curN())--;
   if (*idx >= *curN()) *idx = *curN() - 1;
