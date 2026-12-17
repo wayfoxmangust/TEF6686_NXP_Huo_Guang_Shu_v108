@@ -4,6 +4,9 @@
 #include <Adafruit_ST7789.h>
 #include <Preferences.h>
 
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
 
 /* ===== Пины ===== */
 #define ENC_A   1
@@ -36,17 +39,64 @@ uint32_t stateSaveAt = 0;
 /* ===== Дисплей ===== */
 Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_RST);
 
-/* ===== Режимы free/list, список станций, кнопка ===== */
+/* ===== Режимы: free / list / scanned / volume ===== */
 
-const int MAX_ST = 30;
-uint32_t stations[MAX_ST];   // частоты в тех же единицах, что currentFreq (кГц)
+enum ReceiverMode : uint8_t { MODE_FREE, MODE_LIST, MODE_SCANNED, MODE_VOLUME };
+ReceiverMode mode = MODE_FREE;
+
+const int MAX_ST = 50;
+uint32_t stations[MAX_ST];     // список режима list
 int      nStations = 0;
 int      listIndex = 0;
-bool     listMode  = false;
 
-bool     btnDown = false, btnLongDone = false, savePending = false;
-uint32_t btnDownAt = 0, lastRelease = 0;
+uint32_t scanStations[MAX_ST]; // отдельный список режима scanned
+int      nScan = 0;
+int      scanIndex = 0;
+
+/* Кнопка: серия коротких + переключение режимов удержанием */
+const uint16_t SHORT_MAX_MS   = 500;   // короче — короткое нажатие
+const uint16_t SERIES_GAP_MS  = 400;   // пауза, закрывающая серию коротких
+const uint16_t HOLD_SWITCH_MS = 2000;  // шаг смены режима при удержании
+
+int      pressCount = 0;            // накопленные короткие нажатия
+uint32_t lastRelease = 0;
+bool     btnHeldDone = false;       // удержание уже переключило режим
+uint32_t holdStartAt = 0, lastSwitchAt = 0;
+bool     swStable = true, swPrevStable = true;
+uint32_t swLastChange = 0, swPressTime = 0;
+
+/* Сканер 88–108 МГц */
+const int SCAN_MIN  = 8800;   // 88.0 МГц (те же единицы, что currentFreq)
+const int SCAN_MAX  = 10800;  // 108.0 МГц
+const int SCAN_STEP = 10;     // шаг 100 кГц
+const int SCAN_MIN_LEVEL = 400;      // порог сигнала: >= 30 дБ (значение в 0.1 дБ)
+const uint32_t SCAN_SETTLE_MS = 100; // время на успокоение АГС после перестройки
+bool     scanning = false;
+int      scanPos = SCAN_MIN;
+uint32_t scanNextAt = 0;
+
+/* Громкость: AUDIO cmd 10, значение в 0.1 дБ, диапазон -600..+240, 0 = дефолт */
+const int16_t VOL_MIN = -600;
+const int16_t VOL_MAX = 240;
+const int16_t VOL_STEP = 20;   // 2 дБ на щелчок валкодера
+const int16_t VOL_DEFAULT = 0; // дефолт для одиночного нажатия в volume
+int16_t volume = 0;
+
 uint32_t msgUntil = 0;
+
+const char* modeName(ReceiverMode m) {
+  switch (m) {
+    case MODE_LIST:    return "list";
+    case MODE_SCANNED: return "scanned";
+    case MODE_VOLUME:  return "volume";
+    default:           return "free";
+  }
+}
+
+uint32_t* curList() { return (mode == MODE_SCANNED) ? scanStations : stations; }
+int*      curN()    { return (mode == MODE_SCANNED) ? &nScan      : &nStations; }
+int*      curIdx()  { return (mode == MODE_SCANNED) ? &scanIndex  : &listIndex; }
+
 
 Preferences prefs;
 
@@ -65,6 +115,22 @@ void loadList() {
   prefs.end();
 }
 
+void saveScan() {
+  prefs.begin("fms", false);
+  prefs.putUChar("cnt", nScan);
+  if (nScan) prefs.putBytes("lst", scanStations, nScan * sizeof(uint32_t));
+  prefs.end();
+}
+
+void loadScan() {
+  prefs.begin("fms", true);
+  nScan = prefs.getUChar("cnt", 0);
+  if (nScan > MAX_ST) nScan = MAX_ST;
+  if (nScan) prefs.getBytes("lst", scanStations, nScan * sizeof(uint32_t));
+  prefs.end();
+}
+
+
 void drawMsg(const char* s) {          // короткое подтверждение вместо RDS-строки
   tft.setTextSize(2);
   tft.setTextColor(ST77XX_RED, ST77XX_BLACK);
@@ -73,38 +139,61 @@ void drawMsg(const char* s) {          // короткое подтвержде�
   msgUntil = millis() + 1500;
 }
 
-void drawMode() {                     // режим + счётчик x/y, по центру верхней строки
-  tft.fillRect(0, 0, 320, 12, ST77XX_BLACK);   // очистить всю строку
+void drawMode() {
+  tft.fillRect(0, 0, 320, 12, ST77XX_BLACK);
   char buf[24];
-  if (listMode) {
-    if (nStations) snprintf(buf, sizeof(buf), "list %d/%d", listIndex + 1, nStations);
-    else           snprintf(buf, sizeof(buf), "list empty");
+  switch (mode) {
+    case MODE_LIST:
+      if (nStations) snprintf(buf, sizeof(buf), "list %d/%d", listIndex + 1, nStations);
+      else           snprintf(buf, sizeof(buf), "list empty");
+      break;
+    case MODE_SCANNED:
+      if (scanning)  snprintf(buf, sizeof(buf), "scan %d/30", nScan);
+      else if (nScan) snprintf(buf, sizeof(buf), "scanned %d/%d", scanIndex + 1, nScan);
+      else           snprintf(buf, sizeof(buf), "scanned empty");
+      break;
+    case MODE_VOLUME:
+      snprintf(buf, sizeof(buf), "vol %d.%d dB", volume / 10, abs(volume % 10));
+      break;
+    default:
+      snprintf(buf, sizeof(buf), "free");
   }
-  else snprintf(buf, sizeof(buf), "free");
-  int w = strlen(buf) * 6;            // шрифт size 1: символ 6 px
+  int w = strlen(buf) * 6;
   tft.setTextSize(1);
-  tft.setTextColor(listMode ? ST77XX_YELLOW : ST77XX_GREEN);
+  tft.setTextColor(mode == MODE_FREE ? ST77XX_GREEN : ST77XX_YELLOW);
   tft.setCursor((320 - w) / 2, 2);
   tft.print(buf);
 }
 
-void btnLong() {
-  listMode = !listMode;
+void enterMode(ReceiverMode m) {
+  if (scanning && m != MODE_SCANNED) {              // уходим из скана — снять mute
+    scanning = false;
+    uint16_t zero = 0;
+    tefWrite(MOD_AUDIO, 11, &zero, 1);
+  }
+  mode = m;
+  prefs.begin("fm", false);
+  prefs.putUChar("mode", (uint8_t)m);
+  prefs.end();
+
   drawMode();
   rdsReset();
-  Serial.printf("[btnLong] mode=%s, станций=%d\n",
-                listMode ? "list" : "free", nStations);
-  if (listMode && nStations) {
+  if (m == MODE_LIST && nStations) {
     if (listIndex >= nStations) listIndex = 0;
     currentFreq = stations[listIndex];
-    drawMode(); 
     tefTune(currentFreq);
     drawFreq(currentFreq);
+  } else if (m == MODE_SCANNED && nScan) {
+    if (scanIndex >= nScan) scanIndex = 0;
+    currentFreq = scanStations[scanIndex];
+    tefTune(currentFreq);
+    drawFreq(currentFreq);
+  } else if (m == MODE_VOLUME) {
+    tefSetVolume(volume);                            // зафиксировать известное состояние
   }
 }
 
-void btnShort() {                      // сохранить текущую частоту
-  if (listMode) return;
+void saveStation() {                     // одиночное короткое в free — как раньше
   for (int i = 0; i < nStations; i++)
     if (stations[i] == currentFreq) { drawMsg("already"); return; }
   if (nStations >= MAX_ST) { drawMsg("list full"); return; }
@@ -113,19 +202,286 @@ void btnShort() {                      // сохранить текущую ча
   drawMsg("saved");
 }
 
-void btnDouble() {                     // удалить текущую частоту
-  if (listMode) return;
-  for (int i = 0; i < nStations; i++) {
-    if (stations[i] == currentFreq) {
-      for (int k = i; k < nStations - 1; k++) stations[k] = stations[k + 1];
-      nStations--;
-      if (listIndex >= nStations) listIndex = nStations - 1;
-      saveList();
-      drawMsg("deleted");
-      return;
+void deleteCurrent() {                   // двойное короткое в list/scanned
+  int n = *curN();
+  if (!n) { drawMsg("list empty"); return; }
+  int* idx = curIdx();
+  uint32_t f = curList()[*idx];
+  for (int k = *idx; k < n - 1; k++) curList()[k] = curList()[k + 1];
+  (*curN())--;
+  if (*idx >= *curN()) *idx = *curN() - 1;
+  if (mode == MODE_LIST) saveList(); else saveScan();
+  if (*curN()) {
+    currentFreq = curList()[*idx];
+    tefTune(currentFreq);
+    rdsReset();
+    drawFreq(currentFreq);
+  }
+  drawMode();
+  drawMsg("deleted");
+}
+
+void clearList() {                       // пять коротких в list/scanned
+  *curN() = 0;
+  *curIdx() = 0;
+  if (mode == MODE_LIST) saveList(); else saveScan();
+  drawMode();
+  drawMsg("cleared");
+}
+
+void dispatchPresses(int n) {            // разбор завершённой серии коротких
+  switch (n) {
+    case 1:
+      if      (mode == MODE_FREE)     saveStation();
+      else if (mode == MODE_SCANNED)  startScan();
+      else if (mode == MODE_VOLUME)   tefSetVolume(VOL_DEFAULT);
+      /* MODE_LIST: одиночное короткое — без действия */
+      break;
+    case 2:
+      if (mode == MODE_LIST || mode == MODE_SCANNED) deleteCurrent();
+      /* MODE_FREE: двойное не распознаётся */
+      break;
+    case 5:
+      if (mode == MODE_LIST || mode == MODE_SCANNED) clearList();
+      break;
+    default:                             // 3, 4, 6+ — не заданы
+      break;
+  }
+}
+
+void tefSetVolume(int16_t v) {
+  if (v < VOL_MIN) v = VOL_MIN;
+  if (v > VOL_MAX) v = VOL_MAX;
+  uint16_t p = (uint16_t)(int16_t)v;
+  tefWrite(MOD_AUDIO, 10, &p, 1);        // AUDIO cmd 10 Set_Volume, значение в 0.1 дБ
+  volume = v;
+  drawMode();
+}
+
+void startScan() {
+  nScan = 0;                             // список не пуст — очищаем и пишем заново
+  saveScan();
+  scanIndex = 0;
+  scanPos = SCAN_MIN;
+  scanning = true;
+  uint16_t mute = 1;
+  tefWrite(MOD_AUDIO, 11, &mute, 1);     // mute на время скана
+  tefTune(scanPos);
+  scanNextAt = millis() + SCAN_SETTLE_MS + 200;
+  drawMode();
+}
+
+void scanStep() {                        // вызывать из loop(), один шаг за вызов
+  if (!scanning) return;
+  uint32_t now = millis();
+  if (now < scanNextAt) return;
+
+  // измеряем на текущей частоте (перестроились SCAN_SETTLE_MS назад)
+  uint16_t q[7];
+  if (tefRead(MOD_FM, 128, q, 7)) {
+    int level10 = (int16_t)q[1];
+    if (level10 >= SCAN_MIN_LEVEL) {
+      bool dup = false;                  // защита от дублей по соседним шагам
+      for (int i = 0; i < nScan; i++)
+        if (abs((int)scanStations[i] - scanPos) < 5) { dup = true; break; }
+      if (!dup && nScan < MAX_ST) scanStations[nScan++] = scanPos;
     }
   }
-  drawMsg("not in list");
+
+  scanPos += SCAN_STEP;
+  if (scanPos > SCAN_MAX) {              // конец диапазона
+    scanning = false;
+    uint16_t zero = 0;
+    tefWrite(MOD_AUDIO, 11, &zero, 1);   // mute off
+    saveScan();
+    scanIndex = 0;
+    if (nScan) {
+      currentFreq = scanStations[0];
+      tefTune(currentFreq);
+      rdsReset();
+      drawFreq(currentFreq);
+    }
+    drawMode();
+  } else {
+    tefTune(scanPos);
+    scanNextAt = now + SCAN_SETTLE_MS;
+    drawMode();                          // прогресс scan x/30
+  }
+}
+
+// ================= BT BLE =================
+
+#define BLE_NAME     "TEF6686-HGS-V108"
+#define BLE_SVC_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define BLE_TX_UUID  "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"   // notify -> телефон
+#define BLE_RX_UUID  "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"   // write  <- телефон
+
+BLEServer*         bleServer = nullptr;
+BLECharacteristic* bleTx     = nullptr;
+bool               bleConnected = false;
+
+/* Команды из BLE-таски кладём в буфер, исполняем в loop() */
+char bleCmdBuf[64];
+volatile uint8_t bleCmdLen = 0;
+volatile bool    bleCmdReady = false;
+portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
+
+void bleSend(const String& s) {                   // ответ телефону (notify)
+  if (bleTx && bleConnected) {
+    bleTx->setValue((uint8_t*)s.c_str(), s.length());
+    bleTx->notify();
+    delay(10);
+  }
+  Serial.printf("[BLE->] %s\n", s.c_str());
+}
+
+class BleServerCB : public BLEServerCallbacks {
+  void onConnect(BLEServer*) override {
+    bleConnected = true;
+    Serial.println("[BLE] подключено");
+  }
+  void onDisconnect(BLEServer*) override {
+    bleConnected = false;
+    BLEDevice::startAdvertising();                // снова быть на виду
+    Serial.println("[BLE] отключено, реклама пошла");
+  }
+};
+
+class BleRxCB : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* ch) override {
+    String v = ch->getValue();
+    if (!v.length()) return;
+    portENTER_CRITICAL(&bleMux);
+    size_t n = v.length() < sizeof(bleCmdBuf) - 1 ? v.length() : sizeof(bleCmdBuf) - 1;
+    memcpy(bleCmdBuf, v.c_str(), n);
+    bleCmdBuf[n] = 0;
+    bleCmdReady = true;
+    portEXIT_CRITICAL(&bleMux);
+  }
+};
+
+void bleExecCommand(const char* raw) {            // исполняется ТОЛЬКО из loop()
+  String s = raw; s.trim(); s.toUpperCase();
+  Serial.printf("[BLE<-] %s\n", s.c_str());
+
+  if (s == "SCAN") {
+    if (mode != MODE_SCANNED) enterMode(MODE_SCANNED);
+    if (!scanning) startScan();
+    bleSend("SCAN STARTED");
+    return;
+  }
+
+  if (s.startsWith("MODE ")) {
+    String a = s.substring(5);
+    ReceiverMode m;
+    if      (a == "FREE") m = MODE_FREE;
+    else if (a == "LIST") m = MODE_LIST;
+    else if (a == "SCAN" || a == "SCANNED") m = MODE_SCANNED;
+    else if (a == "VOL"  || a == "VOLUME")  m = MODE_VOLUME;
+    else if (a == "0")    m = MODE_FREE;
+    else if (a == "1")    m = MODE_LIST;
+    else if (a == "2")    m = MODE_SCANNED;
+    else if (a == "3")    m = MODE_VOLUME;
+    else { bleSend("ERR MODE"); return; }
+    enterMode(m);
+    bleSend(String("OK ") + modeName(m));
+    return;
+  }
+
+  if (s.startsWith("VOL")) {
+    String a = s.substring(3); a.trim();
+    if (a.length()) {
+      if (a[0] == '+' || a[0] == '-') tefSetVolume(volume + a.toInt());
+      else                            tefSetVolume(a.toInt());
+    }
+    bleSend(String("VOL ") + volume);
+    return;
+  }
+
+  if (s.startsWith("FREQ ")) {
+    int f = s.substring(5).toInt();
+    if (f < FREQ_MIN || f > FREQ_MAX) { bleSend("ERR FREQ"); return; }
+    if (mode != MODE_FREE) enterMode(MODE_FREE);
+    currentFreq = f;
+    tefTune(currentFreq);
+    rdsReset();
+    stateSaveAt = millis() + 5000;
+    drawFreq(currentFreq);
+    bleSend(String("OK FREQ ") + f);
+    return;
+  }
+
+  if (s == "UP" || s == "DOWN") {
+    int d = (s == "UP") ? 1 : -1;
+    if (scanning) { bleSend("BUSY SCAN"); return; }
+    if (mode == MODE_VOLUME) {
+      tefSetVolume(volume + d * VOL_STEP);
+      bleSend(String("VOL ") + volume);
+    } else if (mode == MODE_LIST || mode == MODE_SCANNED) {
+      int* idx = curIdx(); int n = *curN();
+      if (!n) { bleSend("LIST EMPTY"); return; }
+      *idx += d;
+      if (*idx < 0)  *idx = n - 1;
+      if (*idx >= n) *idx = 0;
+      currentFreq = curList()[*idx];
+      drawMode(); tefTune(currentFreq); rdsReset(); drawFreq(currentFreq);
+      bleSend(String("OK ") + modeName(mode) + " " + (*idx + 1) + "/" + n);
+    } else {
+      int nf = currentFreq + d * STEP_100K;
+      if (nf < FREQ_MIN) nf = FREQ_MIN;
+      if (nf > FREQ_MAX) nf = FREQ_MAX;
+      currentFreq = nf;
+      tefTune(currentFreq); rdsReset();
+      stateSaveAt = millis() + 5000;
+      drawFreq(currentFreq);
+      bleSend(String("OK FREQ ") + currentFreq);
+    }
+    return;
+  }
+
+  if (s == "SAVE") {
+    if (mode == MODE_FREE) saveStation();
+    bleSend(String("LIST ") + nStations);
+    return;
+  }
+
+  if (s == "DEL") {
+    if (mode == MODE_LIST || mode == MODE_SCANNED) deleteCurrent();
+    else bleSend("ERR MODE");
+    return;
+  }
+
+  if (s == "GET") {
+    String r = String("MODE=") + modeName(mode) +
+               " FREQ=" + currentFreq +
+               " VOL=" + volume +
+               " LIST=" + nStations + " SCAN=" + nScan;
+    bleSend(r);
+    return;
+  }
+
+  bleSend("ERR UNKNOWN");
+}
+
+void bleSetup() {
+  BLEDevice::init(BLE_NAME);
+  bleServer = BLEDevice::createServer();
+  bleServer->setCallbacks(new BleServerCB());
+
+  BLEService* svc = bleServer->createService(BLE_SVC_UUID);
+
+  bleTx = svc->createCharacteristic(BLE_TX_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+
+  BLECharacteristic* rx = svc->createCharacteristic(
+      BLE_RX_UUID, BLECharacteristic::PROPERTY_WRITE);
+  rx->setCallbacks(new BleRxCB());
+
+  svc->start();
+  BLEAdvertising* adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(BLE_SVC_UUID);
+  adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+  Serial.println("[BLE] реклама: " BLE_NAME);
 }
 
 
@@ -219,12 +575,10 @@ void waitStatus(uint16_t want, const char *label) {
   uint32_t t0 = millis();
   while (millis() - t0 < 2000) {
     if (opStatus() == want) {
-      Serial.printf("[OK] %s (status=%u)\n", label, want);
       return;
     }
     delay(10);
   }
-  Serial.printf("[FAIL] Не дождались %s (status=%u)\n", label, opStatus());
 }
 
 void tefTune(int freq10kHz) {
@@ -352,14 +706,8 @@ void drawRDS() {
 }
 
 
-// ================= Кнопка =================
-
-uint32_t swLastChange = 0;
-bool swStable = true, swPrevStable = true;
-uint32_t swPressTime = 0;
-
 void setup() {
-  Serial.begin(115200);
+  Serial.begin(921600);
   while (!Serial && millis() < 4000);
 
   // SPI: SCK/MOSI на выбранные пины, MISO не нужен
@@ -380,7 +728,7 @@ void setup() {
   tft.print("FM Tuner NXP TEF6686");
 
   Wire.begin();
-  Wire.setClock(100000);
+  Wire.setClock(400000);
   delay(200);
 
   pinMode(ENC_A, INPUT_PULLUP);
@@ -393,12 +741,25 @@ void setup() {
 
   prefs.begin("fm", true);
   currentFreq = prefs.getInt("cur", currentFreq);
+  mode = (ReceiverMode)prefs.getUChar("mode", (uint8_t)MODE_FREE);
+  if (mode > MODE_VOLUME) mode = MODE_FREE;          // защита от мусора в NVS
+
   prefs.end();
 
   tefInit();
   
   loadList();
   if (listIndex >= nStations) listIndex = 0;
+  loadScan();
+  if (scanIndex >= nScan) scanIndex = 0;
+
+  if (mode == MODE_LIST && nStations) {
+  if (listIndex >= nStations) listIndex = 0;
+    currentFreq = stations[listIndex];
+  } else if (mode == MODE_SCANNED && nScan) {
+    if (scanIndex >= nScan) scanIndex = 0;
+    currentFreq = scanStations[scanIndex];
+  }
 
   uint16_t rdsP[3] = { 1, 2, 2 };   // RDS: вкл. декодер, рестарт после перестройки
   tefWrite(MOD_FM, 81, rdsP, 3);
@@ -407,6 +768,8 @@ void setup() {
   
   drawFreq(currentFreq);
   drawMode();     // ← вот эта строка, последней в setup()
+  bleSetup();
+  vTaskPrioritySet(NULL, 3);   // loopTask: 1 -> 3
 
 }
 
@@ -417,6 +780,16 @@ void loop() {
     prefs.begin("fm", false);
     prefs.putInt("cur", currentFreq);
     prefs.end();
+  }
+
+  // --- BT BLE: исполнение накопленной команды ---
+  if (bleCmdReady) {
+    char local[64];
+    portENTER_CRITICAL(&bleMux);
+    memcpy(local, bleCmdBuf, bleCmdLen + 1);
+    bleCmdReady = false;
+    portEXIT_CRITICAL(&bleMux);
+    bleExecCommand(local);
   }
 
   // --- Валкодер -> частота ---
@@ -431,28 +804,33 @@ void loop() {
   if (delta != 0) {
     noInterrupts(); lastPos = encoderPos; interrupts();
 
-    if (listMode) {
-      if (nStations > 0) {                 // листаем список
-        listIndex += delta * ENC_INVERT;
-        if (listIndex < 0)          listIndex = nStations - 1;
-        if (listIndex >= nStations) listIndex = 0;
-        currentFreq = stations[listIndex];
-        drawMode();                        // обновить счётчик x/y
+    if (scanning) {
+      // во время скана валкодер не трогает тюнер
+    } else if (mode == MODE_VOLUME) {
+      tefSetVolume(volume + delta * VOL_STEP);
+    } else if (mode == MODE_LIST || mode == MODE_SCANNED) {
+      int* idx = curIdx();
+      int n = *curN();
+      if (n > 0) {                       // листаем активный список
+        *idx += delta * ENC_INVERT;
+        if (*idx < 0) *idx = n - 1;
+        if (*idx >= n) *idx = 0;
+        currentFreq = curList()[*idx];
+        drawMode();                      // обновить счётчик x/y
         tefTune(currentFreq);
         rdsReset();
         freqDirty = true;
-        stateSaveAt = millis() + 5000;     // запомнить выбранную станцию
-        Serial.printf("[list] idx=%d f=%u\n", listIndex, currentFreq);
+        stateSaveAt = millis() + 5000;   // запомнить выбранную станцию
+        Serial.printf("[list] idx=%d f=%u\n", *idx, currentFreq);
       }
-      // пустой список — щелчки просто игнорируются
-    } else {                               // свободная перестройка
+    } else {                             // free: свободная перестройка — как было
       int newFreq = currentFreq + delta * STEP_100K * ENC_INVERT;
       if (newFreq < FREQ_MIN) newFreq = FREQ_MIN;
       if (newFreq > FREQ_MAX) newFreq = FREQ_MAX;
       if (newFreq != currentFreq) {
         currentFreq = newFreq;
         freqDirty = true;
-        stateSaveAt = millis() + 5000;     // запомнить частоту
+        stateSaveAt = millis() + 5000;
         if (millis() - lastTuneMs > 30) {
           lastTuneMs = millis();
           tefTune(currentFreq);
@@ -469,37 +847,49 @@ void loop() {
     drawFreq(currentFreq);
   }
 
-  // --- Кнопка: длинное = смена режима, короткое = сохранить, двойное = удалить ---
+  // --- Кнопка: серия коротких + переключение режимов удержанием ---
   bool raw = digitalRead(ENC_SW);
   if (raw != swStable && millis() - swLastChange > 40) {
     swStable = raw;
     swLastChange = millis();
   }
+  uint32_t nowBtn = millis();
+
   if (swStable != swPrevStable) {
     if (!swStable) {                     // нажата
-      swPressTime = millis();
-      btnLongDone = false;
+      swPressTime = nowBtn;
+      btnHeldDone = false;
     } else {                             // отпущена
-      uint32_t hold = millis() - swPressTime;
-      if (hold >= 800) {                 // длинное — смена free/list
-        btnLongDone = true;
-        btnLong();
-      } else {                           // короткое
-        if (savePending && millis() - lastRelease < 400) {
-          savePending = false;
-          btnDouble();                   // два коротких подряд — удалить
-        } else {
-          savePending = true;            // ждём возможное второе
-        }
-        lastRelease = millis();
+      if (!btnHeldDone && nowBtn - swPressTime <= SHORT_MAX_MS) {
+        pressCount++;                    // короткое нажатие в серию
+        lastRelease = nowBtn;
       }
+      // нажатие длиннее SHORT_MAX_MS, но короче HOLD_SWITCH_MS — игнорируется
     }
     swPrevStable = swStable;
   }
-  if (savePending && millis() - lastRelease >= 400) {
-    savePending = false;
-    btnShort();                          // одиночное короткое — сохранить
+
+  // удержание: первая смена режима через 2 с, дальше каждые 2 с, пока держат
+  if (!swStable) {
+    if (!btnHeldDone && nowBtn - swPressTime >= HOLD_SWITCH_MS) {
+      btnHeldDone = true;
+      pressCount = 0;                    // это уже жест удержания, серию сбрасываем
+      lastSwitchAt = nowBtn;
+      enterMode((ReceiverMode)((mode + 1) % 4));
+    } else if (btnHeldDone && nowBtn - lastSwitchAt >= HOLD_SWITCH_MS) {
+      lastSwitchAt = nowBtn;
+      enterMode((ReceiverMode)((mode + 1) % 4));
+    }
   }
+
+  // серия коротких закрыта паузой — разбираем
+  if (pressCount > 0 && nowBtn - lastRelease >= SERIES_GAP_MS) {
+    dispatchPresses(pressCount);
+    pressCount = 0;
+  }
+
+  scanStep();                            // шаг сканера, если идёт скан
+
   if (msgUntil && millis() > msgUntil) { // стереть сообщение о действии
     msgUntil = 0;
     tft.fillRect(20, 150, 148, 26, ST77XX_BLACK);
@@ -521,8 +911,6 @@ void loop() {
       uint16_t s       = 0;
       bool     okS     = tefRead(MOD_FM, 133, &s, 1);
       bool     stereoNow = okS && (s & 0x8000);   // было (s & 0x0001)
-      Serial.printf("[st] q0=0x%04X lvl=%d ok133=%d s=0x%04X st=%d\n",
-                    q[0], level10, okS, s, stereoNow);
 
       // --- Защёлка стерео: показываем только после 2 с непрерывного подтверждения ---
       static bool     stereoShown  = false;
@@ -543,4 +931,5 @@ void loop() {
 //    drawTime();
     }
   }
+  
 }
