@@ -315,6 +315,12 @@ void scanStep() {                        // вызывать из loop(), оди
 #define BLE_TX_UUID  "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"   // notify -> телефон
 #define BLE_RX_UUID  "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"   // write  <- телефон
 
+/* ===== RDS: буферы объявлены здесь, выше bleExecCommand ===== */
+char    rdsPS[9];        // PS: название станции, 8 символов
+char    rdsRT[65];       // RadioText: до 64 символов
+uint8_t psSeen = 0;      // маска принятых пар символов PS
+bool    rdsPSDirty = false, rdsRTDirty = false;
+
 BLEServer*         bleServer = nullptr;
 BLECharacteristic* bleTx     = nullptr;
 bool               bleConnected = false;
@@ -460,6 +466,15 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
+  if (s == "RDS?") {                              // ответ по запросу приложения
+    String ps;
+    for (int i = 0; i < 8; i++) ps += rdsPS[i];
+    ps.trim();
+    String rt(rdsRT); rt.trim();
+    bleSend("RDS=NAME=" + ps + "|TEXT=" + rt);
+    return;
+  }
+
   bleSend("ERR UNKNOWN");
 }
 
@@ -487,21 +502,16 @@ void bleSetup() {
 
 /* ================= RDS ================= */
 
-char    rdsPS[9];        // PS: название станции, 8 символов
-char    rdsRT[65];       // RadioText: до 64 символов
-uint8_t psSeen = 0;      // маска принятых пар символов PS
-bool    rdsPSDirty = false, rdsRTDirty = false;
+char rdsChar(uint8_t c) {                 // символ по таблице G0 стандарта RDS
+  if (c == 0x0A || c == 0x0D) return 0;   // маркер конца текста
+  if (c >= 0x20 && c <= 0x7D) return c;
+  return ' ';
+}
 
 void rdsReset() {
   for (uint8_t i = 0; i < 8;  i++) rdsPS[i] = ' ';
   for (uint8_t i = 0; i < 65; i++) rdsRT[i] = 0;
   psSeen = 0;
-}
-
-char rdsChar(uint8_t c) {                 // символ по таблице G0 стандарта RDS
-  if (c == 0x0A || c == 0x0D) return 0;   // маркер конца текста
-  if (c >= 0x20 && c <= 0x7D) return c;
-  return ' ';
 }
 
 void pollRDS() {
