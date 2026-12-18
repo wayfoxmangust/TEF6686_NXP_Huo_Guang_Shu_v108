@@ -325,10 +325,12 @@ BLEServer*         bleServer = nullptr;
 BLECharacteristic* bleTx     = nullptr;
 bool               bleConnected = false;
 
-/* Команды из BLE-таски кладём в буфер, исполняем в loop() */
-char bleCmdBuf[64];
-volatile uint8_t bleCmdLen = 0;
-volatile bool    bleCmdReady = false;
+/* Команды из BLE-таски: кольцевая очередь вместо одного буфера,
+   чтобы вторая команда не затирала первую (GET vs RDS?) */
+#define BLE_CMD_Q  8
+#define BLE_CMD_SZ 64
+char    bleCmdQ[BLE_CMD_Q][BLE_CMD_SZ];
+volatile uint8_t bleCmdHead = 0, bleCmdTail = 0;
 portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
 
 void bleSend(const String& s) {                   // ответ телефону (notify)
@@ -357,11 +359,13 @@ class BleRxCB : public BLECharacteristicCallbacks {
     String v = ch->getValue();
     if (!v.length()) return;
     portENTER_CRITICAL(&bleMux);
-    size_t n = v.length() < sizeof(bleCmdBuf) - 1 ? v.length() : sizeof(bleCmdBuf) - 1;
-    memcpy(bleCmdBuf, v.c_str(), n);
-    bleCmdBuf[n] = 0;
-    bleCmdLen = n;          // ← вот это было пропущено
-    bleCmdReady = true;
+    uint8_t next = (bleCmdHead + 1) % BLE_CMD_Q;
+    if (next != bleCmdTail) {                    // очередь не переполнилась
+      size_t n = v.length() < BLE_CMD_SZ - 1 ? v.length() : BLE_CMD_SZ - 1;
+      memcpy(bleCmdQ[bleCmdHead], v.c_str(), n);
+      bleCmdQ[bleCmdHead][n] = 0;
+      bleCmdHead = next;
+    }
     portEXIT_CRITICAL(&bleMux);
   }
 };
@@ -458,11 +462,9 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
   }
 
   if (s == "GET") {
-    String r = String("MODE=") + modeName(mode) +
-               " FREQ=" + currentFreq +
-               " VOL=" + volume +
-               " LIST=" + nStations + " SCAN=" + nScan;
-    bleSend(r);
+    // два коротких пакета: каждый влезает в минимальный MTU (20 байт полезной нагрузки)
+    bleSend(String("MODE=") + modeName(mode) + " FREQ=" + currentFreq);
+    bleSend(String("VOL=") + volume + " LIST=" + nStations + " SCAN=" + nScan);
     return;
   }
 
@@ -480,12 +482,14 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
 
 void bleSetup() {
   BLEDevice::init(BLE_NAME);
+  BLEDevice::setMTU(517);              // локальный MTU ESP: без этого остаются 23 байта
   bleServer = BLEDevice::createServer();
   bleServer->setCallbacks(new BleServerCB());
 
   BLEService* svc = bleServer->createService(BLE_SVC_UUID);
 
   bleTx = svc->createCharacteristic(BLE_TX_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+  bleTx->addDescriptor(new BLE2902()); // CCCD: без него телефон не сможет нормально подписаться
 
   BLECharacteristic* rx = svc->createCharacteristic(
       BLE_RX_UUID, BLECharacteristic::PROPERTY_WRITE);
@@ -726,11 +730,11 @@ void setup() {
   tft.init(240, 320);
   tft.invertDisplay(false);
   tft.setRotation(1);  // Поворот на 90 градусов
-  
+
   // Итоговая ориентация: вариант 7 из теста — MX|MV|MY (0xE0)
   uint8_t madctl = ST77XX_MADCTL_MX | ST77XX_MADCTL_MV | ST77XX_MADCTL_MY;
   tft.sendCommand(ST77XX_MADCTL, &madctl, 1);
-  
+
   tft.fillScreen(ST77XX_BLACK);
   tft.setTextColor(ST77XX_CYAN);
   tft.setTextSize(2);
@@ -757,14 +761,14 @@ void setup() {
   prefs.end();
 
   tefInit();
-  
+
   loadList();
   if (listIndex >= nStations) listIndex = 0;
   loadScan();
   if (scanIndex >= nScan) scanIndex = 0;
 
   if (mode == MODE_LIST && nStations) {
-  if (listIndex >= nStations) listIndex = 0;
+    if (listIndex >= nStations) listIndex = 0;
     currentFreq = stations[listIndex];
   } else if (mode == MODE_SCANNED && nScan) {
     if (scanIndex >= nScan) scanIndex = 0;
@@ -773,9 +777,9 @@ void setup() {
 
   uint16_t rdsP[3] = { 1, 2, 2 };   // RDS: вкл. декодер, рестарт после перестройки
   tefWrite(MOD_FM, 81, rdsP, 3);
-  
+
   rdsReset();
-  
+
   drawFreq(currentFreq);
   drawMode();     // ← вот эта строка, последней в setup()
   bleSetup();
@@ -792,12 +796,12 @@ void loop() {
     prefs.end();
   }
 
-  // --- BT BLE: исполнение накопленной команды ---
-  if (bleCmdReady) {
-    char local[64];
+  // --- BT BLE: исполнение накопленных команд из очереди ---
+  while (bleCmdTail != bleCmdHead) {
+    char local[BLE_CMD_SZ];
     portENTER_CRITICAL(&bleMux);
-    memcpy(local, bleCmdBuf, bleCmdLen + 1);
-    bleCmdReady = false;
+    strcpy(local, bleCmdQ[bleCmdTail]);
+    bleCmdTail = (bleCmdTail + 1) % BLE_CMD_Q;
     portEXIT_CRITICAL(&bleMux);
     bleExecCommand(local);
   }
@@ -940,5 +944,5 @@ void loop() {
       drawRDS();
     }
   }
-  
+
 }
