@@ -938,7 +938,6 @@ void loop() {
 
       drawLevel(level10, stereoShown);
       drawRDS();
-//    drawTime();
     }
   }
   
