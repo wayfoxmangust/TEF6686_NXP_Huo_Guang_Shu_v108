@@ -354,6 +354,7 @@ class BleRxCB : public BLECharacteristicCallbacks {
     size_t n = v.length() < sizeof(bleCmdBuf) - 1 ? v.length() : sizeof(bleCmdBuf) - 1;
     memcpy(bleCmdBuf, v.c_str(), n);
     bleCmdBuf[n] = 0;
+    bleCmdLen = n;          // ← вот это было пропущено
     bleCmdReady = true;
     portEXIT_CRITICAL(&bleMux);
   }
