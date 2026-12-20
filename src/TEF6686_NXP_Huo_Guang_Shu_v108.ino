@@ -320,6 +320,14 @@ char    rdsRT[65];       // RadioText: до 64 символов
 uint8_t psSeen = 0;      // маска принятых пар символов PS
 bool    rdsPSDirty = false, rdsRTDirty = false;
 
+/* ===== Часы: источник — приложение (BLE) или RDS CT ===== */
+uint32_t timeEpoch  = 0;      // секунд с 1970-01-01 (местное время)
+uint32_t timeBaseMs = 0;      // millis() в момент установки timeEpoch
+bool     timeValid  = false;
+uint8_t  timeSrc    = 0;      // 1 = приложение, 2 = RDS CT
+bool     ctOnce     = false;  // первый принятый CT применяем сразу
+uint32_t ctLastMs   = 0;
+
 BLEServer*         bleServer = nullptr;
 BLECharacteristic* bleTx     = nullptr;
 bool               bleConnected = false;
@@ -390,6 +398,15 @@ class BleRxCB : public BLECharacteristicCallbacks {
     portEXIT_CRITICAL(&bleMux);
   }
 };
+
+static int32_t daysFromCivil(int y, int m, int d) {  // дата → дни с 1970-01-01
+  y -= (m <= 2);
+  int32_t era = (y >= 0 ? y : y - 399) / 400;
+  uint32_t yoe = (uint32_t)(y - era * 400);
+  uint32_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  uint32_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int32_t)doe - 719468;
+}
 
 void bleExecCommand(const char* raw) {            // исполняется ТОЛЬКО из loop()
   String s = raw; s.trim(); s.toUpperCase();
@@ -489,6 +506,23 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
+  if (s.startsWith("TIME=")) {              // TIME=YYYY-MM-DD HH:MM:SS (местное время телефона)
+    int y, mo, d, h, mi, se;
+    if (sscanf(s.substring(5).c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) == 6
+        && y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31
+        && h <= 23 && mi <= 59 && se <= 59) {
+      int64_t days = daysFromCivil(y, mo, d);
+      timeEpoch  = (uint32_t)(days * 86400LL + h * 3600LL + mi * 60LL + se);
+      timeBaseMs = millis();
+      timeValid  = true;
+      timeSrc    = 1;
+      bleSend("OK TIME");
+    } else {
+      bleSend("ERR TIME");
+    }
+    return;
+  }
+
   if (s == "RDS?") {                              // ответ по запросу приложения
     String ps;
     for (int i = 0; i < 8; i++) ps += rdsPS[i];
@@ -554,6 +588,28 @@ void rdsReset() {
   psSeen = 0;
 }
 
+void applyRDSCt(uint16_t B, uint16_t C, uint16_t D) {  // группа 4A: Clock Time
+  if (bleConnected) return;                     // подключено приложение — время от него
+  if (!ctOnce && millis() - ctLastMs < 60000) return;  // не чаще раза в минуту
+
+  uint32_t mjd = ((uint32_t)(B & 0x0003) << 15) | (C >> 1);   // 2 бита из B + 15 из C
+  uint8_t  hh  = ((C & 0x0001) << 4) | ((D >> 12) & 0x0F);    // 1 бит из C + 4 из D
+  uint8_t  mm  = (D >> 6) & 0x3F;                             // 6 бит минут
+  int      off = (D & 0x1F) * 30;                // смещение, минуты; бит 5 — знак
+  if (D & 0x0020) off = -off;
+
+  if (hh > 23 || mm > 59) return;
+  if (mjd < 58844 || mjd > 64000) return;       // здравые пределы: 2020..2093
+
+  ctOnce = true; ctLastMs = millis();
+  int64_t sec = (int64_t)(mjd - 40587) * 86400LL + hh * 3600LL + mm * 60LL; // UTC
+  sec += off * 60;                              // UTC + смещение = местное время
+  timeEpoch  = (uint32_t)sec;
+  timeBaseMs = millis();
+  timeValid  = true;
+  timeSrc    = 2;
+}
+
 void pollRDS() {
   uint16_t r[5];
   if (!tefRead(MOD_FM, 130, r, 5)) return;
@@ -581,6 +637,9 @@ void pollRDS() {
     for (uint8_t k = 0; k < 4 && c[k]; k++) rdsRT[i + k] = c[k];
     rdsRTDirty = true;
   }
+
+  // группа 4A: Clock Time — станция передаёт её раз в минуту
+  if (grp == 4 && ver == 0) applyRDSCt(B, C, D);
 }
 
 
@@ -753,6 +812,21 @@ void drawRDS() {
     tft.print(line);
     for (uint8_t i = 0; i < 18 - n; i++) tft.print(' ');  // затираем хвост
   }
+}
+
+
+void drawTime() {                        // правый верхний угол, под "MHz"
+  if (!timeValid) return;
+  uint32_t e = timeEpoch + (millis() - timeBaseMs) / 1000;
+  int h = (e / 3600) % 24;
+  int m = (e / 60) % 60;
+  static int lastHM = -1;
+  if (h * 100 + m == lastHM) return;     // перерисовка только при смене минуты
+  lastHM = h * 100 + m;
+  tft.setTextSize(2);
+  tft.setTextColor(timeSrc == 1 ? ST77XX_GREEN : ST77XX_YELLOW, ST77XX_BLACK);
+  tft.setCursor(244, 70);
+  tft.printf("%02d:%02d", h, m);
 }
 
 
@@ -950,6 +1024,10 @@ void loop() {
     lastRDS = millis();
     pollRDS();
   }
+
+  // --- Часы: раз в секунду, перерисовка при смене минуты ---
+  static uint32_t lastClockChk = 0;
+  if (millis() - lastClockChk > 1000) { lastClockChk = millis(); drawTime(); }
 
   // --- Статус и уровень: обновляем экран раз в 0.5 с ---
   static uint32_t lastStatus = 0;
