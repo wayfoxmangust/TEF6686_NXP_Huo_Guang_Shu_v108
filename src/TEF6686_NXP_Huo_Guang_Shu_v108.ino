@@ -6,7 +6,6 @@
 
 #include <BLEDevice.h>
 #include <BLEServer.h>
-#include <BLE2902.h>
 
 /* ===== Пины ===== */
 #define ENC_A   1
@@ -342,6 +341,28 @@ void bleSend(const String& s) {                   // ответ телефону
   Serial.printf("[BLE->] %s\n", s.c_str());
 }
 
+void bleSendList(const char* tag, uint32_t* arr, int n) {  // список частот по запросу
+  if (!n) { bleSend(String(tag) + "=EMPTY"); return; }
+  bleSend(String(tag) + "=N:" + n);          // шапка: количество станций
+  String part = String(tag) + "=D:";
+  bool first = true;
+  for (int i = 0; i < n; i++) {
+    String item = String(arr[i]);
+    int add = item.length() + (first ? 0 : 1);
+    if (part.length() + add > 60) {          // порция не длиннее 60 байт (запас под MTU 23)
+      bleSend(part);
+      part = String(tag) + "=D:";
+      first = true;
+      add = item.length();
+    }
+    if (!first) part += ",";
+    part += item;
+    first = false;
+  }
+  if (!first) bleSend(part);
+  bleSend(String(tag) + "=E");               // маркер конца списка
+}
+
 class BleServerCB : public BLEServerCallbacks {
   void onConnect(BLEServer*) override {
     bleConnected = true;
@@ -477,6 +498,22 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
+  if (s == "LIST?") {                             // содержимое списка list
+    bleSendList("LIST", stations, nStations);
+    return;
+  }
+
+  if (s == "SCAN?") {                             // содержимое списка scanned
+    bleSendList("SCAN", scanStations, nScan);
+    return;
+  }
+
+  if (s == "LISTS?") {                            // оба списка подряд: LIST, затем SCAN
+    bleSendList("LIST", stations, nStations);
+    bleSendList("SCAN", scanStations, nScan);
+    return;
+  }
+
   bleSend("ERR UNKNOWN");
 }
 
@@ -489,7 +526,6 @@ void bleSetup() {
   BLEService* svc = bleServer->createService(BLE_SVC_UUID);
 
   bleTx = svc->createCharacteristic(BLE_TX_UUID, BLECharacteristic::PROPERTY_NOTIFY);
-  bleTx->addDescriptor(new BLE2902()); // CCCD: без него телефон не сможет нормально подписаться
 
   BLECharacteristic* rx = svc->createCharacteristic(
       BLE_RX_UUID, BLECharacteristic::PROPERTY_WRITE);
