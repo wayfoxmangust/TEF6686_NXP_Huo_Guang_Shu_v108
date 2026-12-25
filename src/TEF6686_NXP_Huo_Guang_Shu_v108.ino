@@ -524,6 +524,26 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
+  // === ПРАВКА 2: GOTO — тап по станции из приложения ===
+  if (s.startsWith("GOTO ")) {
+    int f = s.substring(5).toInt();
+    if (f < FREQ_MIN || f > FREQ_MAX) { bleSend("ERR FREQ"); return; }
+    if (scanning) { bleSend("BUSY SCAN"); return; }
+    if (mode == MODE_LIST || mode == MODE_SCANNED) {
+      int n = *curN();                          // синхронизировать индекс, чтобы
+      for (int i = 0; i < n; i++)               // валкодер продолжил с этой станции
+        if (curList()[i] == (uint32_t)f) { *curIdx() = i; break; }
+      drawMode();
+    }
+    currentFreq = f;
+    tefTune(currentFreq);
+    rdsReset();
+    stateSaveAt = millis() + 5000;
+    drawFreq(currentFreq);
+    bleSend(String("OK GOTO ") + f);
+    return;
+  }
+
   if (s == "UP" || s == "DOWN") {
     int d = (s == "UP") ? 1 : -1;
     if (scanning) { bleSend("BUSY SCAN"); return; }
@@ -552,9 +572,10 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
+  // === ПРАВКА 1: SAVE из любого режима, ответ в формате LIST= ===
   if (s == "SAVE") {
-    if (mode == MODE_FREE) saveStation();
-    bleSend(String("LIST ") + nStations);
+    saveStation();                              // было: только из MODE_FREE
+    bleSend(String("LIST=") + nStations);
     return;
   }
 
@@ -933,6 +954,15 @@ void updateRdsDisplay() {
   if (rdsRTDirty) {
     rdsRTDirty = false;
     drawRT();
+  }
+
+  // === ПРАВКА 3: RDS-пуш в приложение, троттлинг раз в секунду ===
+  static uint32_t lastRdsPush = 0;
+  if (bleConnected && millis() - lastRdsPush > 1000 && (rdsPSDirty || rdsRTDirty)) {
+    lastRdsPush = millis();
+    String ps; for (int i = 0; i < 8; i++) ps += rdsPS[i]; ps.trim();
+    String rt(rdsRT); rt.trim();
+    bleSend("RDS=NAME=" + ps + "|TEXT=" + rt);
   }
 }
 
