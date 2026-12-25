@@ -34,7 +34,6 @@ uint32_t lastTuneCmd = 0;    // момент последней команды �
 
 uint32_t stateSaveAt = 0;
 
-
 /* ===== Дисплей ===== */
 Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_RST);
 
@@ -88,14 +87,15 @@ bool mphSuppression = true;            // NXP советует 'on' по умо�
    Подбирается по месту: у слабого сигнала WAM даже без отражений бывает 20-40% */
 const uint16_t WAM_ACTIVE_TH = 300;
 
-/* ===== Раскладка экрана v2 ===== */
-const int FREQ_FIELD_Y = 18;    // верх поля частоты
-const int FREQ_FIELD_H = 92;    // высота поля: y 18..109
-const int FAN_RAYS     = 20;    // лучей в веере
-const int FAN_LEN      = 28;    // длина луча, px
-const int FAN_PX       = 34;    // пивот от края экрана по X (левый/правый)
-const int FAN_PY       = 106;   // пивот по Y (низ поля частоты)
-const uint16_t FAN_DIM = 0x39E7; // приглушённый серый для пустых лучей
+/* ===== Раскладка экрана v3 (макет screen_mock_v10) ===== */
+const int FREQ_FIELD_Y  = 20;    // верх поля частоты (шапка 5..19, зазор 1 px)
+const int FREQ_FIELD_H  = 74;    // поле частоты: y 20..93
+const int FREQ_CURSOR_Y = 30;    // глиф size 7 (56 px): y 30..79
+const int CLOCK_Y  = 96;         // часы size 4 (32 px): y 96..127
+const int INFO_Y   = 136;        // инфострока size 2: 136..151
+const int PS_Y     = 158;        // PS и сообщения saved/deleted: 158..165
+const int RT_Y     = 186;        // RadioText: 186..193
+const int RT_MAXCH = 53;         // 320 / 6 px на символ (size 1)
 
 /* WAM: три состояния цвета частоты */
 enum WamState : uint8_t { WAM_GOOD, WAM_OK, WAM_BAD };
@@ -104,6 +104,7 @@ const uint16_t WAM_OK_TH   = 500;   // <= 50% — нормально (голуб
 const uint16_t COL_SKYBLUE = 0x65BF;   // голубой: чистый ST77XX_BLUE слишком тёмный
 WamState wamState = WAM_OK;
 uint16_t wam10    = 0;
+int      level10Disp = 0;          // уровень для инфостроки, 0.1 дБ
 bool     stereoShown = false;      // защёлка стерео (заполняется в loop)
 
 uint32_t msgUntil = 0;
@@ -155,19 +156,21 @@ void loadScan() {
 }
 
 
-void drawMsg(const char* s) {          // короткое подтверждение вместо RDS-строки
-  tft.setTextSize(2);
+/* Сообщение в строку PS: зачистка поля, красный текст, возврат PS по таймеру */
+void showMsg(const char* s) {
+  tft.fillRect(0, PS_Y, 320, 26, ST77XX_BLACK);
+  tft.setTextSize(1);
   tft.setTextColor(ST77XX_RED, ST77XX_BLACK);
-  tft.setCursor(20, 156);
-  tft.printf("%-12s", s);
+  tft.setCursor(20, PS_Y);
+  tft.print(s);
   msgUntil = millis() + 1500;
 }
 
 void drawMode() {
-  tft.fillRect(0, 0, 228, 16, ST77XX_BLACK);   // часы живут в своей зоне 232..320
+  tft.fillRect(0, 5, 320, 16, ST77XX_BLACK);
   tft.setTextSize(2);
   tft.setTextColor(ST77XX_GREEN, ST77XX_BLACK);
-  tft.setCursor(2, 0);
+  tft.setCursor(2, 5);
   tft.print(modeName(mode));
 
   char buf[20];
@@ -189,7 +192,7 @@ void drawMode() {
   if (have) {
     int w = strlen(buf) * 12;
     tft.setTextColor(ST77XX_MAGENTA, ST77XX_BLACK);
-    tft.setCursor(172 - w / 2, 0);
+    tft.setCursor(160 - w / 2, 5);
     tft.print(buf);
   }
 }
@@ -207,6 +210,8 @@ void enterMode(ReceiverMode m) {
 
   drawMode();
   rdsReset();
+  drawPS();
+  drawRT();
   if (m == MODE_LIST && nStations) {
     if (listIndex >= nStations) listIndex = 0;
     currentFreq = stations[listIndex];
@@ -224,16 +229,16 @@ void enterMode(ReceiverMode m) {
 
 void saveStation() {                     // одиночное короткое в free — как раньше
   for (int i = 0; i < nStations; i++)
-    if (stations[i] == currentFreq) { drawMsg("already"); return; }
-  if (nStations >= MAX_ST) { drawMsg("list full"); return; }
+    if (stations[i] == currentFreq) { showMsg("already"); return; }
+  if (nStations >= MAX_ST) { showMsg("list full"); return; }
   stations[nStations++] = currentFreq;
   saveList();
-  drawMsg("saved");
+  showMsg("saved");
 }
 
 void deleteCurrent() {                   // двойное короткое в list/scanned
   int n = *curN();
-  if (!n) { drawMsg("list empty"); return; }
+  if (!n) { showMsg("list empty"); return; }
   int* idx = curIdx();
   for (int k = *idx; k < n - 1; k++) curList()[k] = curList()[k + 1];
   (*curN())--;
@@ -246,7 +251,7 @@ void deleteCurrent() {                   // двойное короткое в l
     drawFreq(currentFreq);
   }
   drawMode();
-  drawMsg("deleted");
+  showMsg("deleted");
 }
 
 void clearList() {                       // пять коротких в list/scanned
@@ -254,7 +259,7 @@ void clearList() {                       // пять коротких в list/sc
   *curIdx() = 0;
   if (mode == MODE_LIST) saveList(); else saveScan();
   drawMode();
-  drawMsg("cleared");
+  showMsg("cleared");
 }
 
 void dispatchPresses(int n) {            // разбор завершённой серии коротких
@@ -284,7 +289,7 @@ void tefSetVolume(int16_t v) {
   tefWrite(MOD_AUDIO, 10, &p, 1);        // AUDIO cmd 10 Set_Volume, значение в 0.1 дБ
   volume = v;
   drawMode();
-  drawVolFan();
+  drawInfoRow();
 }
 
 void tefSetMphSuppression(bool on) {
@@ -808,7 +813,6 @@ void encoderISR() {
 }
 
 
-
 // ================= Дисплей =================
 
 uint16_t wamColor() {
@@ -817,103 +821,20 @@ uint16_t wamColor() {
   return ST77XX_YELLOW;
 }
 
-const char* wamName() {
-  if (wamState == WAM_BAD) return "WAM BAD";
-  if (wamState == WAM_OK)  return "WAM OK";
-  return "WAM GOOD";
-}
-
+/* --- частота size 7, по центру по фактической ширине текста --- */
 void drawFreq(int freq10kHz) {
-  tft.fillRect(34, FREQ_FIELD_Y, 252, FREQ_FIELD_H, ST77XX_BLACK);
+  tft.fillRect(0, FREQ_FIELD_Y, 320, FREQ_FIELD_H, ST77XX_BLACK);
   char buf[8];
   snprintf(buf, sizeof(buf), "%d.%02d", freq10kHz / 100, freq10kHz % 100);
   int w = strlen(buf) * 42;              // size 7: ячейка 42x56
   tft.setTextSize(7);
-  tft.setTextColor(wamColor());
-  tft.setCursor((320 - w) / 2, 30);
+  tft.setTextColor(wamColor(), ST77XX_BLACK);
+  tft.setCursor((320 - w) / 2, FREQ_CURSOR_Y);
   tft.print(buf);
 }
 
-/* один луч: точка-пивот + угол, рисуется цепочкой квадратов 3x3 */
-void drawFanRay(int px, int py, int deg, uint16_t col) {
-  float a = deg * PI / 180.0;
-  float dx = cosf(a), dy = -sinf(a);          // экранный Y растёт вниз
-  for (int r = 4; r <= FAN_LEN; r += 2)       // отступ 4px от пивота
-    tft.fillRect((int)roundf(px + dx * r) - 1,
-                 (int)roundf(py + dy * r) - 1, 3, 3, col);
-}
-
-/* веер: left — уровень (лучи влево-вверх), right — громкость (вправо-вверх).
-   Заполнено n лучей из FAN_RAYS, остальные — приглушённые */
-void drawFan(bool left, int n, uint16_t colFill) {
-  int px = left ? FAN_PX : 320 - FAN_PX;
-  // чистим только сектор веера, цифры частоты не задеваем
-  tft.fillRect(left ? px - FAN_LEN - 2 : px, FAN_PY - FAN_LEN - 2,
-               FAN_LEN + 2, FAN_LEN + 2, ST77XX_BLACK);
-  for (int i = 0; i < FAN_RAYS; i++) {
-    int deg = left ? 180 - i * 90 / (FAN_RAYS - 1)
-                   :        i * 90 / (FAN_RAYS - 1);
-    drawFanRay(px, FAN_PY, deg, i < n ? colFill : FAN_DIM);
-  }
-}
-
-void drawLevelFan(int level10, bool stereo) {
-  static int  lastN = -1;
-  static bool lastSt = false;
-  int n = constrain(level10, 0, 1000) * FAN_RAYS / 1000;
-  uint16_t col = stereo ? ST77XX_GREEN : ST77XX_ORANGE;
-  if (n != lastN || stereo != lastSt) {
-    drawFan(true, n, col);
-    lastN = n; lastSt = stereo;
-  }
-}
-
-void drawVolFan() {
-  static int lastN = -1;
-  int n = (int32_t)(volume - VOL_MIN) * FAN_RAYS / (VOL_MAX - VOL_MIN);
-  if (n != lastN) {
-    drawFan(false, n, ST77XX_MAGENTA);
-    lastN = n;
-  }
-}
-
-void drawInfoRow() {                     // стерео слева, WAM в центре
-  tft.fillRect(0, 112, 320, 18, ST77XX_BLACK);
-  tft.setTextSize(2);
-  tft.setTextColor(stereoShown ? ST77XX_GREEN : ST77XX_ORANGE, ST77XX_BLACK);
-  tft.setCursor(2, 114);
-  tft.print(stereoShown ? "stereo" : "mono");
-  int w = strlen(wamName()) * 12;
-  tft.setTextColor(wamColor(), ST77XX_BLACK);
-  tft.setCursor((320 - w) / 2, 114);
-  tft.print(wamName());
-}
-
-void drawRDS() {
-  if (rdsPSDirty) {
-    rdsPSDirty = false;
-    tft.setTextSize(2);
-    tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
-    tft.setCursor(20, 78);
-    tft.print(rdsPS);
-  }
-  if (rdsRTDirty) {
-    rdsRTDirty = false;
-    const char* p = rdsRT;
-    while (*p == ' ') p++;                 // отступ от ведущих пробелов
-    char line[19]; uint8_t n = 0;
-    while (*p && n < 18) line[n++] = *p++;
-    line[n] = 0;
-    tft.setTextSize(2);
-    tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
-    tft.setCursor(20, 178);
-    tft.print(line);
-    for (uint8_t i = 0; i < 18 - n; i++) tft.print(' ');  // затираем хвост
-  }
-}
-
-
-void drawTime() {                        // правый верхний угол строки режима
+/* --- часы size 4 под частотой, по центру --- */
+void drawTime() {
   if (!timeValid) return;
   uint32_t e = timeEpoch + (millis() - timeBaseMs) / 1000;
   int h = (e / 3600) % 24;
@@ -921,20 +842,95 @@ void drawTime() {                        // правый верхний угол
   static int     lastHM  = -1;
   static uint8_t lastSrc = 0;
   if (h * 100 + m == lastHM && timeSrc == lastSrc) return;  // смена минуты ИЛИ источника
-  lastHM = h * 100 + m;
+  lastHM  = h * 100 + m;
   lastSrc = timeSrc;
 
-  tft.fillRect(232, 0, 88, 16, ST77XX_BLACK);
-  tft.setTextSize(2);
+  tft.fillRect(88, CLOCK_Y - 2, 144, 38, ST77XX_BLACK);
+  tft.setTextSize(4);
   tft.setTextColor(timeSrc == 1 ? ST77XX_GREEN : ST77XX_YELLOW, ST77XX_BLACK);
-  tft.setCursor(258, 0);                 // 5 символов * 12 px, выравнивание к правому краю
+  tft.setCursor(100, CLOCK_Y);           // 5 символов * 24 px = 120, центр экрана
   tft.printf("%02d:%02d", h, m);
 
   if (timeSrc == 2) {                    // индекс источника: RDS CT
     tft.setTextSize(1);
     tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
-    tft.setCursor(232, 8);               // слева от часов, по нижней кромке строки
+    tft.setCursor(88, CLOCK_Y + 26);
     tft.print("ct");
+  }
+}
+
+/* --- инфострока size 2, отцентрирована по суммарной ширине сегментов --- */
+void drawInfoRow() {
+  tft.fillRect(0, INFO_Y, 320, 16, ST77XX_BLACK);
+  tft.setTextSize(2);
+
+  const char* stStr = stereoShown ? "stereo" : "mono";
+
+  int a = abs(level10Disp);
+  char sL[20];
+  snprintf(sL, sizeof(sL), " L%s%d.%d",
+           level10Disp < 0 ? "-" : "", a / 10, a % 10);
+
+  char sW[20];
+  snprintf(sW, sizeof(sW), " W%d.%d", wam10 / 10, wam10 % 10);
+
+  int av = abs(volume);
+  char sV[20];
+  snprintf(sV, sizeof(sV), " V%s%d.%d",
+           volume < 0 ? "-" : "", av / 10, av % 10);
+
+  int total = strlen(stStr) + strlen(sL) + strlen(sW) + strlen(sV);
+  total *= 12;
+  int x = (320 - total) / 2;             // центр всей строки
+  if (x < 0) x = 0;                      // страховка от вылета за край
+
+  tft.setCursor(x, INFO_Y);
+  tft.setTextColor(stereoShown ? ST77XX_GREEN : ST77XX_ORANGE, ST77XX_BLACK);
+  tft.print(stStr);
+
+  tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+  tft.print(sL);
+
+  tft.setTextColor(wamColor(), ST77XX_BLACK);
+  tft.print(sW);
+
+  tft.setTextColor(ST77XX_MAGENTA, ST77XX_BLACK);
+  tft.print(sV);
+}
+
+/* --- PS: голубой, size 1, y = 158 --- */
+void drawPS() {
+  tft.fillRect(0, PS_Y, 320, 26, ST77XX_BLACK);
+  tft.setTextSize(1);
+  tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
+  tft.setCursor(20, PS_Y);
+  tft.print(rdsPS);
+}
+
+/* --- RadioText: жёлтый, size 1, обрезка по ширине --- */
+void drawRT() {
+  tft.fillRect(0, RT_Y, 320, 12, ST77XX_BLACK);
+  tft.setTextSize(1);
+  tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
+  tft.setCursor(20, RT_Y);
+  const char* p = rdsRT;
+  while (*p == ' ') p++;                 // отступ от ведущих пробелов
+  size_t n = strlen(p);
+  if (n > RT_MAXCH) n = RT_MAXCH;
+  char line[RT_MAXCH + 1];
+  memcpy(line, p, n);
+  line[n] = 0;
+  tft.print(line);
+}
+
+void updateRdsDisplay() {
+  if (rdsPSDirty) {
+    rdsPSDirty = false;
+    if (msgUntil <= millis()) drawPS();  // не перекрывать сообщение saved/deleted
+  }
+  if (rdsRTDirty) {
+    rdsRTDirty = false;
+    drawRT();
   }
 }
 
@@ -955,10 +951,6 @@ void setup() {
   tft.sendCommand(ST77XX_MADCTL, &madctl, 1);
 
   tft.fillScreen(ST77XX_BLACK);
-  tft.setTextColor(ST77XX_CYAN);
-  tft.setTextSize(2);
-  tft.setCursor(20, 210);  // Корректируем положение текста
-  tft.print("FM Tuner NXP TEF6686");
 
   Wire.begin();
   Wire.setClock(400000);
@@ -1002,8 +994,9 @@ void setup() {
 
   drawFreq(currentFreq);
   drawMode();         // шапка: режим + счётчик (часы появятся, когда придёт время)
-  drawVolFan();       // веер громкости с приглушёнными лучами
-  drawInfoRow();      // инфострока: stereo/mono + WAM
+  drawInfoRow();      // инфострока: stereo/mono | L | W | V
+  drawPS();
+  drawRT();
   bleSetup();
   vTaskPrioritySet(NULL, 3);   // loopTask: 1 -> 3
 
@@ -1055,6 +1048,8 @@ void loop() {
         drawMode();                      // обновить счётчик x/y
         tefTune(currentFreq);
         rdsReset();
+        drawPS();
+        drawRT();
         freqDirty = true;
         stateSaveAt = millis() + 5000;   // запомнить выбранную станцию
         Serial.printf("[list] idx=%d f=%u\n", *idx, currentFreq);
@@ -1126,15 +1121,16 @@ void loop() {
 
   scanStep();                            // шаг сканера, если идёт скан
 
-  if (msgUntil && millis() > msgUntil) { // стереть сообщение о действии
+  if (msgUntil && millis() > msgUntil) { // возврат PS после saved/deleted
     msgUntil = 0;
-    tft.fillRect(20, 150, 148, 26, ST77XX_BLACK);
+    drawPS();
   }
 
   static uint32_t lastRDS = 0;
   if (millis() - lastRDS > 100) {          // чтение RDS каждые 100 мс
     lastRDS = millis();
     pollRDS();
+    updateRdsDisplay();
   }
 
   // --- Часы: раз в секунду, перерисовка при смене минуты или источника ---
@@ -1147,7 +1143,7 @@ void loop() {
     lastStatus = millis();
     uint16_t q[7];
     if (tefRead(MOD_FM, 128, q, 7)) {
-      int level10 = (int16_t)q[1];
+      level10Disp = (int16_t)q[1];
       wam10 = q[3];
       wamState = (wam10 <= WAM_GOOD_TH) ? WAM_GOOD
                : (wam10 <= WAM_OK_TH)   ? WAM_OK
@@ -1170,18 +1166,19 @@ void loop() {
         stereoShown = false;              // моно показываем сразу, без задержки
       }
 
-      drawLevelFan(level10, stereoShown);
-
       static WamState lastWam = WAM_OK;
       static bool lastStereoTxt = false;
-      if (wamState != lastWam || stereoShown != lastStereoTxt) {
+      static int  lastLevel = 0;
+      static int  lastVol = 0;
+      if (wamState != lastWam || stereoShown != lastStereoTxt ||
+          level10Disp != lastLevel || volume != lastVol) {
         lastWam = wamState;
         lastStereoTxt = stereoShown;
+        lastLevel = level10Disp;
+        lastVol = volume;
         drawFreq(currentFreq);           // перекрасить частоту под новое WAM
         drawInfoRow();
       }
-
-      drawRDS();
     }
   }
 
