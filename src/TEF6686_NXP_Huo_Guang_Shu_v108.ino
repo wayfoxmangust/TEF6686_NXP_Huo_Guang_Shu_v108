@@ -59,7 +59,7 @@ const uint16_t HOLD_SWITCH_MS = 2000;  // шаг смены режима при 
 int      pressCount = 0;            // накопленные короткие нажатия
 uint32_t lastRelease = 0;
 bool     btnHeldDone = false;       // удержание уже переключило режим
-uint32_t holdStartAt = 0, lastSwitchAt = 0;
+uint32_t lastSwitchAt = 0;
 bool     swStable = true, swPrevStable = true;
 uint32_t swLastChange = 0, swPressTime = 0;
 
@@ -67,7 +67,7 @@ uint32_t swLastChange = 0, swPressTime = 0;
 const int SCAN_MIN  = 8800;   // 88.0 МГц (те же единицы, что currentFreq)
 const int SCAN_MAX  = 10800;  // 108.0 МГц
 const int SCAN_STEP = 10;     // шаг 100 кГц
-const int SCAN_MIN_LEVEL = 400;      // порог сигнала: >= 30 дБ (значение в 0.1 дБ)
+const int SCAN_MIN_LEVEL = 400;      // порог сигнала: >= 40 дБ (значение в 0.1 дБ)
 const uint32_t SCAN_SETTLE_MS = 100; // время на успокоение АГС после перестройки
 bool     scanning = false;
 int      scanPos = SCAN_MIN;
@@ -173,7 +173,7 @@ void drawMode() {
   tft.setCursor(2, 5);
   tft.print(modeName(mode));
 
-  char buf[20];
+  char buf[34];                              // запас под теоретически длинные числа
   bool have = true;
   switch (mode) {
     case MODE_LIST:
@@ -650,6 +650,7 @@ char rdsChar(uint8_t c) {                 // символ по таблице G0
 void rdsReset() {
   for (uint8_t i = 0; i < 8;  i++) rdsPS[i] = ' ';
   for (uint8_t i = 0; i < 65; i++) rdsRT[i] = 0;
+  rdsPS[8] = 0;                           // страховка: терминатор за 8-м символом
   psSeen = 0;
 }
 
@@ -753,6 +754,7 @@ void waitStatus(uint16_t want, const char *label) {
     }
     delay(10);
   }
+  Serial.printf("[TEF] статус %u не дождались (%s)\n", want, label);
 }
 
 void tefTune(int freq10kHz) {
@@ -824,7 +826,7 @@ uint16_t wamColor() {
 /* --- частота size 7, по центру по фактической ширине текста --- */
 void drawFreq(int freq10kHz) {
   tft.fillRect(0, FREQ_FIELD_Y, 320, FREQ_FIELD_H, ST77XX_BLACK);
-  char buf[8];
+  char buf[16];
   snprintf(buf, sizeof(buf), "%d.%02d", freq10kHz / 100, freq10kHz % 100);
   int w = strlen(buf) * 42;              // size 7: ячейка 42x56
   tft.setTextSize(7);
@@ -1149,9 +1151,7 @@ void loop() {
                : (wam10 <= WAM_OK_TH)   ? WAM_OK
                : WAM_BAD;
 
-      uint16_t s = 0;
-      bool okS = tefRead(MOD_FM, 133, &s, 1);
-      bool stereoNow = okS && (s & 0x8000);
+      bool stereoNow = tefGetStereo();   // читаем через общую функцию
 
       // --- Защёлка стерео: показываем только после 2 с непрерывного подтверждения ---
       static uint32_t stereoSeenMs = 0;
