@@ -81,6 +81,13 @@ const int16_t VOL_STEP = 20;   // 2 дБ на щелчок валкодера
 const int16_t VOL_DEFAULT = 0; // дефолт для одиночного нажатия в volume
 int16_t volume = 0;
 
+/* iMS: подавление многолучёвки. Регистр write-only, статус держим в ESP */
+bool mphSuppression = true;            // NXP советует 'on' по умолчанию
+
+/* WAM: порог статуса "многолучёвка обнаружена", единицы 0.1% (300 = 30%).
+   Подбирается по месту: у слабого сигнала WAM даже без отражений бывает 20-40% */
+const uint16_t WAM_ACTIVE_TH = 300;
+
 uint32_t msgUntil = 0;
 
 const char* modeName(ReceiverMode m) {
@@ -147,7 +154,7 @@ void drawMode() {
       else           snprintf(buf, sizeof(buf), "list empty");
       break;
     case MODE_SCANNED:
-      if (scanning)  snprintf(buf, sizeof(buf), "scan %d/30", nScan);
+      if (scanning)  snprintf(buf, sizeof(buf), "scan %d/%d", nScan, MAX_ST);
       else if (nScan) snprintf(buf, sizeof(buf), "scanned %d/%d", scanIndex + 1, nScan);
       else           snprintf(buf, sizeof(buf), "scanned empty");
       break;
@@ -254,6 +261,12 @@ void tefSetVolume(int16_t v) {
   tefWrite(MOD_AUDIO, 10, &p, 1);        // AUDIO cmd 10 Set_Volume, значение в 0.1 дБ
   volume = v;
   drawMode();
+}
+
+void tefSetMphSuppression(bool on) {
+  uint16_t m = on ? 1 : 0;
+  tefWrite(MOD_FM, 20, &m, 1);           // FM cmd 20 Set_MphSuppression: 0=off, 1=on
+  mphSuppression = on;
 }
 
 void startScan() {
@@ -446,6 +459,29 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
+  if (s.startsWith("MP=")) {
+    String a = s.substring(3);
+    if      (a == "ON")  tefSetMphSuppression(true);
+    else if (a == "OFF") tefSetMphSuppression(false);
+    else { bleSend("ERR MP"); return; }
+    bleSend(String("OK MP ") + (mphSuppression ? "ON" : "OFF"));
+    return;
+  }
+
+  if (s == "MP?") {
+    bleSend(String("MP=") + (mphSuppression ? "ON" : "OFF"));
+    return;
+  }
+
+  if (s == "WAM?") {
+    uint16_t q[7];
+    if (!tefRead(MOD_FM, 128, q, 7)) { bleSend("ERR WAM"); return; }
+    int wam10 = q[3];                              // 0..1000, шаг 0.1%
+    String st = (wam10 >= WAM_ACTIVE_TH) ? "ON" : "OFF";
+    bleSend(String("WAM=") + st + " VAL=" + (wam10 / 10) + "." + (wam10 % 10));
+    return;
+  }
+
   if (s.startsWith("FREQ ")) {
     int f = s.substring(5).toInt();
     if (f < FREQ_MIN || f > FREQ_MAX) { bleSend("ERR FREQ"); return; }
@@ -590,7 +626,7 @@ void rdsReset() {
 
 void applyRDSCt(uint16_t B, uint16_t C, uint16_t D) {  // группа 4A: Clock Time
   if (bleConnected) return;                     // подключено приложение — время от него
-  if (!ctOnce && millis() - ctLastMs < 60000) return;  // не чаще раза в минуту
+  if (ctOnce && millis() - ctLastMs < 60000) return;  // не чаще раза в минуту
 
   uint32_t mjd = ((uint32_t)(B & 0x0003) << 15) | (C >> 1);   // 2 бита из B + 15 из C
   uint8_t  hh  = ((C & 0x0001) << 4) | ((D >> 12) & 0x0F);    // 1 бит из C + 4 из D
@@ -871,6 +907,7 @@ void setup() {
   prefs.end();
 
   tefInit();
+  tefSetMphSuppression(mphSuppression);              // iMS: применить сохранённое состояние
 
   loadList();
   if (listIndex >= nStations) listIndex = 0;
