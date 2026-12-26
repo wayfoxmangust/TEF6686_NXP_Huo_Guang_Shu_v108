@@ -69,7 +69,7 @@ const int CLOCK_TW = 5 * 12;             // ширина "21:45" = 60 px
 const int CLOCK_X = 320 - 10 - CLOCK_TW; // правый край, отступ 10 px
 const int CLOCK_Y = 5;                   // верх поля часов
 const int RT_X = 10,   RT_Y = 197;       // RadioText: size 1
-const int RT_MAXCH = 53;                 // 320 / 6 px на символ (size 1)
+const int RT_MAXCH = 51;                 // (320 - 10) / 6 px, с учётом окантовки ±1
 const int ST_Y = 216;                    // статус-строка: size 1, без фона
 
 /* WAM: три состояния цвета частоты */
@@ -153,6 +153,8 @@ void clearList();
 void dispatchPresses(int n);
 void bleSend(const String& s);
 void bgRestore(int x, int y, int w, int h);
+void tuneTo(int f);
+int  bleChunkLen();
 
 const char* modeName(ReceiverMode m) {
   switch (m) {
@@ -235,7 +237,7 @@ void printOutlined(int x, int y, const char* s, uint16_t color) {
 
 /* --- частота size 4, левый верх, цвет по WAM --- */
 void drawFreq(int freq10kHz) {
-  bgRestore(0, 0, 245, 38);               // зона частоты, не задевая часы
+  bgRestore(0, 0, 250, 38);               // "100.10 MHz" доходит до x=248, зона 250
   char buf[20];
   snprintf(buf, sizeof(buf), "%d.%02d MHz", freq10kHz / 100, freq10kHz % 100);
   tft.setTextSize(FREQ_SIZE);
@@ -278,7 +280,9 @@ void drawTime() {
   lastHM  = h * 100 + m;
   lastSrc = timeSrc;
 
-  bgRestore(CLOCK_X - 4, CLOCK_Y - 2, CLOCK_TW + 8, 22);
+  /* Очистка от x=249: зона начинается правее хвоста "MHz" частоты
+     (текст частоты доходит до x=248), чтобы не подрезать его букву "z". */
+  bgRestore(CLOCK_X - 1, CLOCK_Y - 2, CLOCK_TW + 5, 22);
   char buf[8];
   snprintf(buf, sizeof(buf), "%02d:%02d", h, m);
   printOutlined(CLOCK_X, CLOCK_Y, buf,
@@ -341,6 +345,17 @@ void showMsg(const char* s, uint16_t color) {
   printOutlined(x, ST_Y, s, color);
 }
 
+/* Полная перестройка: частота + сброс RDS + отрисовка всех трёх строк.
+   Единая точка для BLE-команд, смены режима, удаления и конца скана. */
+void tuneTo(int f) {
+  currentFreq = f;
+  tefTune(f);
+  rdsReset();
+  drawFreq(f);
+  drawPS();
+  drawRT();
+}
+
 void enterMode(ReceiverMode m) {
   if (scanning && m != MODE_SCANNED) {              // уходим из скана — снять mute
     scanning = false;
@@ -352,29 +367,17 @@ void enterMode(ReceiverMode m) {
   prefs.putUChar("mode", (uint8_t)m);
   prefs.end();
 
-  rdsReset();
-  drawPS();
-  drawRT();
-
   char buf[34];
   bool have = true;
   switch (m) {
     case MODE_LIST:
       if (listIndex >= nStations) listIndex = 0;
-      if (nStations) {
-        currentFreq = stations[listIndex];
-        tefTune(currentFreq);
-        drawFreq(currentFreq);
-      }
+      if (nStations) tuneTo(stations[listIndex]);
       snprintf(buf, sizeof(buf), "MODE: list %d/%d", listIndex + 1, nStations);
       break;
     case MODE_SCANNED:
       if (scanIndex >= nScan) scanIndex = 0;
-      if (nScan && !scanning) {
-        currentFreq = scanStations[scanIndex];
-        tefTune(currentFreq);
-        drawFreq(currentFreq);
-      }
+      if (nScan && !scanning) tuneTo(scanStations[scanIndex]);
       snprintf(buf, sizeof(buf), "MODE: scanned %d/%d", scanIndex + 1, nScan);
       break;
     case MODE_VOLUME:
@@ -407,12 +410,7 @@ void deleteCurrent() {                   // двойное короткое в l
   if (*idx >= *curN()) *idx = *curN() - 1;
   if (*idx < 0) *idx = 0;                          // clamp вниз
   if (mode == MODE_LIST) saveList(); else saveScan();
-  if (*curN()) {
-    currentFreq = curList()[*idx];
-    tefTune(currentFreq);
-    rdsReset();
-    drawFreq(currentFreq);
-  }
+  if (*curN()) tuneTo(curList()[*idx]);
   showMsg("deleted");
 }
 
@@ -494,12 +492,7 @@ void scanStep() {                        // вызывать из loop(), оди
     tefWrite(MOD_AUDIO, 11, &zero, 1);   // mute off
     saveScan();
     scanIndex = 0;
-    if (nScan) {
-      currentFreq = scanStations[0];
-      tefTune(currentFreq);
-      rdsReset();
-      drawFreq(currentFreq);
-    }
+    if (nScan) tuneTo(scanStations[0]);
     drawStatus();
   } else {
     tefTune(scanPos);
@@ -518,6 +511,7 @@ void scanStep() {                        // вызывать из loop(), оди
 BLEServer*         bleServer = nullptr;
 BLECharacteristic* bleTx     = nullptr;
 bool               bleConnected = false;
+volatile uint16_t  blePeerMtu = 23;    // согласованный MTU; до согласования — минимум
 
 /* Команды из BLE-таски: кольцевая очередь */
 #define BLE_CMD_Q  8
@@ -526,24 +520,38 @@ char    bleCmdQ[BLE_CMD_Q][BLE_CMD_SZ];
 volatile uint8_t bleCmdHead = 0, bleCmdTail = 0;
 portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
 
+/* Полезная нагрузка одного notify: MTU - 3, но не меньше 20 (MTU 23).
+   Приложение разбирает каждый notify как отдельное сообщение, поэтому
+   всё, что уходит по BLE, обязано влезать в этот лимит. */
+int bleChunkLen() {
+  int lim = blePeerMtu - 3;
+  if (lim < 20) lim = 20;
+  return lim;
+}
+
 void bleSend(const String& s) {                   // ответ телефону (notify)
+  String out = s;
+  int lim = bleChunkLen();
+  if ((int)out.length() > lim) out = out.substring(0, lim);  // не длиннее канала
   if (bleTx && bleConnected) {
-    bleTx->setValue((uint8_t*)s.c_str(), s.length());
+    bleTx->setValue((uint8_t*)out.c_str(), out.length());
     bleTx->notify();
     delay(10);
   }
-  Serial.printf("[BLE->] %s\n", s.c_str());
+  Serial.printf("[BLE->] %s\n", out.c_str());
 }
 
 void bleSendList(const char* tag, uint32_t* arr, int n) {  // список частот по запросу
   if (!n) { bleSend(String(tag) + "=EMPTY"); return; }
   bleSend(String(tag) + "=N:" + n);
+  int cap = bleChunkLen();               // порция подстраивается под реальный MTU
+  if (cap > 60) cap = 60;                // и не длиннее согласованного формата
   String part = String(tag) + "=D:";
   bool first = true;
   for (int i = 0; i < n; i++) {
     String item = String(arr[i]);
     int add = item.length() + (first ? 0 : 1);
-    if (part.length() + add > 60) {
+    if (part.length() + add > cap) {
       bleSend(part);
       part = String(tag) + "=D:";
       first = true;
@@ -560,10 +568,16 @@ void bleSendList(const char* tag, uint32_t* arr, int n) {  // список ча�
 class BleServerCB : public BLEServerCallbacks {
   void onConnect(BLEServer*) override {
     bleConnected = true;
+    blePeerMtu = 23;                     // до согласования — минимальный
     Serial.println("[BLE] подключено");
+  }
+  void onMtuChanged(BLEServer*, ble_gap_conn_desc*, uint16_t mtu) override {
+    blePeerMtu = mtu;                    // реальный MTU после согласования
+    Serial.printf("[BLE] MTU=%u\n", (unsigned)blePeerMtu);
   }
   void onDisconnect(BLEServer*) override {
     bleConnected = false;
+    blePeerMtu = 23;
     BLEDevice::startAdvertising();
     Serial.println("[BLE] отключено, реклама пошла");
   }
@@ -660,11 +674,8 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     int f = s.substring(5).toInt();
     if (f < FREQ_MIN || f > FREQ_MAX) { bleSend("ERR FREQ"); return; }
     if (mode != MODE_FREE) enterMode(MODE_FREE);
-    currentFreq = f;
-    tefTune(currentFreq);
-    rdsReset();
+    tuneTo(f);
     stateSaveAt = millis() + 5000;
-    drawFreq(currentFreq);
     bleSend(String("OK FREQ ") + f);
     return;
   }
@@ -679,11 +690,8 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
         if (curList()[i] == (uint32_t)f) { *curIdx() = i; break; }
       drawStatus();
     }
-    currentFreq = f;
-    tefTune(currentFreq);
-    rdsReset();
+    tuneTo(f);
     stateSaveAt = millis() + 5000;
-    drawFreq(currentFreq);
     bleSend(String("OK GOTO ") + f);
     return;
   }
@@ -700,17 +708,14 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
       *idx += d;
       if (*idx < 0)  *idx = n - 1;
       if (*idx >= n) *idx = 0;
-      currentFreq = curList()[*idx];
-      tefTune(currentFreq); rdsReset(); drawFreq(currentFreq);
+      tuneTo(curList()[*idx]);
       bleSend(String("OK ") + modeName(mode) + " " + (*idx + 1) + "/" + n);
     } else {
       int nf = currentFreq + d * STEP_100K;
       if (nf < FREQ_MIN) nf = FREQ_MIN;
       if (nf > FREQ_MAX) nf = FREQ_MAX;
-      currentFreq = nf;
-      tefTune(currentFreq); rdsReset();
+      tuneTo(nf);
       stateSaveAt = millis() + 5000;
-      drawFreq(currentFreq);
       bleSend(String("OK FREQ ") + currentFreq);
     }
     return;
@@ -728,9 +733,19 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
+  /* Ответы GET: на MTU 185 уходят двумя пакетами как раньше; при узком канале
+     (MTU 23, полезная нагрузка 20) строки до 24 символов рвутся — поэтому
+     длинные пакеты разбиваются на короткие, токен-парсер поймёт оба варианта. */
   if (s == "GET") {
-    bleSend(String("MODE=") + modeName(mode) + " FREQ=" + currentFreq);
-    bleSend(String("VOL=") + volume + " LIST=" + nStations + " SCAN=" + nScan);
+    int lim = bleChunkLen();
+    String p1 = String("MODE=") + modeName(mode) + " FREQ=" + currentFreq;
+    String p2 = String("VOL=") + volume + " LIST=" + nStations + " SCAN=" + nScan;
+    if ((int)p1.length() <= lim) bleSend(p1);
+    else { bleSend(String("MODE=") + modeName(mode));
+           bleSend(String("FREQ=") + currentFreq); }
+    if ((int)p2.length() <= lim) bleSend(p2);
+    else { bleSend(String("VOL=") + volume + " LIST=" + nStations);
+           bleSend(String("SCAN=") + nScan); }
     return;
   }
 
@@ -794,7 +809,7 @@ void bleSetup() {
 
   BLECharacteristic* rx = svc->createCharacteristic(
       BLE_RX_UUID, BLECharacteristic::PROPERTY_WRITE);
-  rx->setCallbacks(new BleRxCB());
+    rx->setCallbacks(new BleRxCB());
 
   svc->start();
   BLEAdvertising* adv = BLEDevice::getAdvertising();
@@ -1002,7 +1017,16 @@ void updateRdsDisplay() {
     lastRdsPush = millis();
     String ps; for (int i = 0; i < 8; i++) ps += rdsPS[i]; ps.trim();
     String rt(rdsRT); rt.trim();
-    bleSend("RDS=NAME=" + ps + "|TEXT=" + rt);
+    String line = "RDS=NAME=" + ps + "|TEXT=" + rt;
+    int lim = bleChunkLen();
+    if ((int)line.length() > lim) {              // не влезает в один notify:
+      String head = "RDS=NAME=" + ps + "|TEXT="; // ужимаем TEXT, имя не режем
+      if ((int)head.length() < lim)
+        line = head + rt.substring(0, lim - head.length());
+      else
+        line = "RDS=NAME=" + ps;                 // канал совсем узкий — только имя
+    }
+    bleSend(line);
   }
 }
 
@@ -1113,6 +1137,8 @@ void loop() {
         currentFreq = curList()[*idx];
         tefTune(currentFreq);
         rdsReset();
+        drawPS();                        // PS и RT обновить сразу: буферы пусты,
+        drawRT();                        // на экране не должен висеть старый текст
         freqDirty = true;
         stateSaveAt = millis() + 5000;
         Serial.printf("[list] idx=%d f=%u\n", *idx, currentFreq);
