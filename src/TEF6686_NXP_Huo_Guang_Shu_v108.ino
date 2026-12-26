@@ -498,6 +498,7 @@ void scanStep() {                        // вызывать из loop(), оди
     tefTune(scanPos);
     scanNextAt = now + SCAN_SETTLE_MS;
     drawStatus();                        // прогресс scan x/50
+    bleSend("SCAN DONE");                // приложению: скан завершён    
   }
 }
 
