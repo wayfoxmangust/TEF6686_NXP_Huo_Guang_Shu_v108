@@ -1,3 +1,8 @@
+/*  TEF6686 + ST7789 320x240 + валкодер + BLE (Nordic UART)
+ *  Раскладка v4: утверждённый макет с фоновым изображением.
+ *  Рядом со скетчем должен лежать bg_320x240.h (массив bg[320*240], RGB565).
+ */
+
 #include <Wire.h>
 #include <SPI.h>
 #include <Adafruit_GFX.h>
@@ -6,6 +11,11 @@
 
 #include <BLEDevice.h>
 #include <BLEServer.h>
+#if ESP_ARDUINO_VERSION_MAJOR < 3
+  #include <BLE2902.h>      // CCCD для notify (core 2.x; в 3.x добавляется сам)
+#endif
+
+#include "bg_320x240.h"     // const uint16_t bg[320*240] — фон, ~150 КБ во flash
 
 /* ===== Пины ===== */
 #define ENC_A   1
@@ -27,18 +37,54 @@ const uint8_t MOD_APPL  = 64;
 const int FREQ_MIN = 8750;   // 87.5 МГц
 const int FREQ_MAX = 10800;  // 108.0 МГц
 const int STEP_100K = 10;
-#define ENC_INVERT -1        // как договорились: инверсия направления
+#define ENC_INVERT -1        // инверсия направления валкодера
 
 int currentFreq = 10010;
 uint32_t lastTuneCmd = 0;    // момент последней команды перестройки
-
 uint32_t stateSaveAt = 0;
+
+/* ===== RDS: буферы (используются функциями дисплея ниже) ===== */
+char    rdsPS[9];        // PS: название станции, 8 символов
+char    rdsRT[65];       // RadioText: до 64 символов
+uint8_t psSeen = 0;      // маска принятых пар символов PS
+bool    rdsPSDirty = false, rdsRTDirty = false;
+
+/* ===== Часы: источник — приложение (BLE) или RDS CT ===== */
+uint32_t timeEpoch  = 0;      // секунд с 1970-01-01 (местное время)
+uint32_t timeBaseMs = 0;      // millis() в момент установки timeEpoch
+bool     timeValid  = false;
+uint8_t  timeSrc    = 0;      // 1 = приложение, 2 = RDS CT
+bool     ctOnce     = false;  // первый принятый CT применяем сразу
+uint32_t ctLastMs   = 0;
 
 /* ===== Дисплей ===== */
 Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_RST);
 
-/* ===== Режимы: free / list / scanned / volume ===== */
+/* ===== Раскладка v4 (утверждённый макет, фон вместо заливки) ===== */
+const int FREQ_SIZE = 4;                 // частота: size 4 (24x32)
+const int FREQ_X = 8,  FREQ_Y = 3;       // частота: x 8, y 3..35
+const int PS_X = 10,   PS_Y = 40;        // RDS PS: size 1, y 40
+const int CLOCK_SIZE = 2;                // часы: size 2 (12x16)
+const int CLOCK_TW = 5 * 12;             // ширина "21:45" = 60 px
+const int CLOCK_X = 320 - 10 - CLOCK_TW; // правый край, отступ 10 px
+const int CLOCK_Y = 5;                   // верх поля часов
+const int RT_X = 10,   RT_Y = 197;       // RadioText: size 1
+const int RT_MAXCH = 53;                 // 320 / 6 px на символ (size 1)
+const int ST_Y = 216;                    // статус-строка: size 1, без фона
 
+/* WAM: три состояния цвета частоты */
+enum WamState : uint8_t { WAM_GOOD, WAM_OK, WAM_BAD };
+const uint16_t WAM_GOOD_TH = 150;   // <= 15% — отлично (жёлтый)
+const uint16_t WAM_OK_TH   = 500;   // <= 50% — нормально (голубой), выше — плохо (красный)
+const uint16_t COL_SKYBLUE = 0x65BF;   // голубой
+WamState wamState = WAM_OK;
+uint16_t wam10    = 0;
+int      level10Disp = 0;          // уровень для инфостроки, 0.1 дБ
+bool     stereoShown = false;      // защёлка стерео (заполняется в loop)
+
+uint32_t msgUntil = 0;
+
+/* ===== Режимы: free / list / scanned / volume ===== */
 enum ReceiverMode : uint8_t { MODE_FREE, MODE_LIST, MODE_SCANNED, MODE_VOLUME };
 ReceiverMode mode = MODE_FREE;
 
@@ -56,58 +102,57 @@ const uint16_t SHORT_MAX_MS   = 500;   // короче — короткое на
 const uint16_t SERIES_GAP_MS  = 400;   // пауза, закрывающая серию коротких
 const uint16_t HOLD_SWITCH_MS = 2000;  // шаг смены режима при удержании
 
-int      pressCount = 0;            // накопленные короткие нажатия
+int      pressCount = 0;
 uint32_t lastRelease = 0;
-bool     btnHeldDone = false;       // удержание уже переключило режим
+bool     btnHeldDone = false;
 uint32_t lastSwitchAt = 0;
 bool     swStable = true, swPrevStable = true;
 uint32_t swLastChange = 0, swPressTime = 0;
 
 /* Сканер 88–108 МГц */
-const int SCAN_MIN  = 8800;   // 88.0 МГц (те же единицы, что currentFreq)
-const int SCAN_MAX  = 10800;  // 108.0 МГц
-const int SCAN_STEP = 10;     // шаг 100 кГц
-const int SCAN_MIN_LEVEL = 400;      // порог сигнала: >= 40 дБ (значение в 0.1 дБ)
-const uint32_t SCAN_SETTLE_MS = 100; // время на успокоение АГС после перестройки
+const int SCAN_MIN  = 8800;
+const int SCAN_MAX  = 10800;
+const int SCAN_STEP = 10;
+const int SCAN_MIN_LEVEL = 400;      // порог сигнала: >= 40 дБ
+const uint32_t SCAN_SETTLE_MS = 100;
 bool     scanning = false;
 int      scanPos = SCAN_MIN;
 uint32_t scanNextAt = 0;
 
-/* Громкость: AUDIO cmd 10, значение в 0.1 дБ, диапазон -600..+240, 0 = дефолт */
+/* Громкость: AUDIO cmd 10, значение в 0.1 дБ */
 const int16_t VOL_MIN = -600;
 const int16_t VOL_MAX = 240;
-const int16_t VOL_STEP = 20;   // 2 дБ на щелчок валкодера
-const int16_t VOL_DEFAULT = 0; // дефолт для одиночного нажатия в volume
+const int16_t VOL_STEP = 20;
+const int16_t VOL_DEFAULT = 0;
 int16_t volume = 0;
 
 /* iMS: подавление многолучёвки. Регистр write-only, статус держим в ESP */
-bool mphSuppression = true;            // NXP советует 'on' по умолчанию
+bool mphSuppression = true;
 
-/* WAM: порог статуса "многолучёвка обнаружена", единицы 0.1% (300 = 30%).
-   Подбирается по месту: у слабого сигнала WAM даже без отражений бывает 20-40% */
+/* WAM: порог статуса "многолучёвка обнаружена", единицы 0.1% */
 const uint16_t WAM_ACTIVE_TH = 300;
 
-/* ===== Раскладка экрана v3 (макет screen_mock_v10) ===== */
-const int FREQ_FIELD_Y  = 20;    // верх поля частоты (шапка 5..19, зазор 1 px)
-const int FREQ_FIELD_H  = 74;    // поле частоты: y 20..93
-const int FREQ_CURSOR_Y = 30;    // глиф size 7 (56 px): y 30..79
-const int CLOCK_Y  = 96;         // часы size 4 (32 px): y 96..127
-const int INFO_Y   = 136;        // инфострока size 2: 136..151
-const int PS_Y     = 158;        // PS и сообщения saved/deleted: 158..165
-const int RT_Y     = 186;        // RadioText: 186..193
-const int RT_MAXCH = 53;         // 320 / 6 px на символ (size 1)
-
-/* WAM: три состояния цвета частоты */
-enum WamState : uint8_t { WAM_GOOD, WAM_OK, WAM_BAD };
-const uint16_t WAM_GOOD_TH = 150;   // <= 15% — отлично (жёлтый)
-const uint16_t WAM_OK_TH   = 500;   // <= 50% — нормально (голубой), выше — плохо (красный)
-const uint16_t COL_SKYBLUE = 0x65BF;   // голубой: чистый ST77XX_BLUE слишком тёмный
-WamState wamState = WAM_OK;
-uint16_t wam10    = 0;
-int      level10Disp = 0;          // уровень для инфостроки, 0.1 дБ
-bool     stereoShown = false;      // защёлка стерео (заполняется в loop)
-
-uint32_t msgUntil = 0;
+/* ===== Прототипы (скетч собирается и как .cpp под PlatformIO) ===== */
+bool tefWrite(uint8_t module, uint8_t cmd, const uint16_t *params, uint8_t n);
+bool tefRead(uint8_t module, uint8_t cmd, uint16_t *data, uint8_t n);
+void tefTune(int freq10kHz);
+void tefSetVolume(int16_t v);
+void tefSetMphSuppression(bool on);
+void rdsReset();
+uint16_t wamColor();
+void drawFreq(int freq10kHz);
+void drawPS();
+void drawRT();
+void drawStatus();
+void showMsg(const char* s, uint16_t color = ST77XX_RED);
+void enterMode(ReceiverMode m);
+void startScan();
+void saveStation();
+void deleteCurrent();
+void clearList();
+void dispatchPresses(int n);
+void bleSend(const String& s);
+void bgRestore(int x, int y, int w, int h);
 
 const char* modeName(ReceiverMode m) {
   switch (m) {
@@ -121,7 +166,6 @@ const char* modeName(ReceiverMode m) {
 uint32_t* curList() { return (mode == MODE_SCANNED) ? scanStations : stations; }
 int*      curN()    { return (mode == MODE_SCANNED) ? &nScan      : &nStations; }
 int*      curIdx()  { return (mode == MODE_SCANNED) ? &scanIndex  : &listIndex; }
-
 
 Preferences prefs;
 
@@ -155,46 +199,146 @@ void loadScan() {
   prefs.end();
 }
 
+// ================= Дисплей: фон, окантовка =================
 
-/* Сообщение в строку PS: зачистка поля, красный текст, возврат PS по таймеру */
-void showMsg(const char* s) {
-  tft.fillRect(0, PS_Y, 320, 26, ST77XX_BLACK);
-  tft.setTextSize(1);
-  tft.setTextColor(ST77XX_RED, ST77XX_BLACK);
-  tft.setCursor(20, PS_Y);
-  tft.print(s);
-  msgUntil = millis() + 1500;
+/* Восстановить прямоугольник фона из flash на экран */
+void bgRestore(int x, int y, int w, int h) {
+  if (x < 0) { w += x; x = 0; }
+  if (y < 0) { h += y; y = 0; }
+  if (x + w > 320) w = 320 - x;
+  if (y + h > 240) h = 240 - y;
+  if (w <= 0 || h <= 0) return;
+  static uint16_t line[320];              // 640 байт DRAM, буфер одной строки
+  tft.startWrite();
+  tft.setAddrWindow(x, y, w, h);
+  for (int row = 0; row < h; row++) {
+    memcpy_P(line, &bg[(uint32_t)(y + row) * 320 + x], w * 2);
+    tft.writePixels(line, w);
+  }
+  tft.endWrite();
 }
 
-void drawMode() {
-  tft.fillRect(0, 5, 320, 16, ST77XX_BLACK);
-  tft.setTextSize(2);
-  tft.setTextColor(ST77XX_GREEN, ST77XX_BLACK);
-  tft.setCursor(2, 5);
-  tft.print(modeName(mode));
+/* Текст с тонкой тёмной окантовкой: 8 соседних позиций чёрным, затем цвет.
+   Фон текста прозрачный — не затирает картинку. */
+void printOutlined(int x, int y, const char* s, uint16_t color) {
+  for (int8_t dy = -1; dy <= 1; dy++)
+    for (int8_t dx = -1; dx <= 1; dx++) {
+      if (dx == 0 && dy == 0) continue;
+      tft.setCursor(x + dx, y + dy);
+      tft.setTextColor(0x0000);
+      tft.print(s);
+    }
+  tft.setCursor(x, y);
+  tft.setTextColor(color);
+  tft.print(s);
+}
 
-  char buf[34];                              // запас под теоретически длинные числа
-  bool have = true;
-  switch (mode) {
-    case MODE_LIST:
-      snprintf(buf, sizeof(buf), "list %d/%d", listIndex + 1, nStations);
-      break;
-    case MODE_SCANNED:
-      if (scanning) snprintf(buf, sizeof(buf), "scan %d/%d", nScan, MAX_ST);
-      else          snprintf(buf, sizeof(buf), "scanned %d/%d", scanIndex + 1, nScan);
-      break;
-    case MODE_VOLUME:
-      snprintf(buf, sizeof(buf), "vol %d.%d dB", volume / 10, abs(volume % 10));
-      break;
-    default:
-      have = false;                            // free: центр пуст
+/* --- частота size 4, левый верх, цвет по WAM --- */
+void drawFreq(int freq10kHz) {
+  bgRestore(0, 0, 245, 38);               // зона частоты, не задевая часы
+  char buf[20];
+  snprintf(buf, sizeof(buf), "%d.%02d MHz", freq10kHz / 100, freq10kHz % 100);
+  tft.setTextSize(FREQ_SIZE);
+  tft.setTextColor(wamColor());           // прозрачный фон текста
+  tft.setCursor(FREQ_X, FREQ_Y);
+  tft.print(buf);
+}
+
+/* --- RDS PS: голубой, size 1 --- */
+void drawPS() {
+  bgRestore(PS_X - 2, PS_Y - 1, 66, 12);
+  tft.setTextSize(1);
+  tft.setTextColor(ST77XX_CYAN);
+  tft.setCursor(PS_X, PS_Y);
+  tft.print(rdsPS);
+}
+
+/* --- RadioText: жёлтый с окантовкой, обрезка по ширине --- */
+void drawRT() {
+  bgRestore(RT_X - 2, RT_Y - 2, 320 - RT_X + 2, 14);
+  const char* p = rdsRT;
+  while (*p == ' ') p++;                  // отступ от ведущих пробелов
+  size_t n = strlen(p);
+  if (n > RT_MAXCH) n = RT_MAXCH;
+  char line[RT_MAXCH + 1];
+  memcpy(line, p, n);
+  line[n] = 0;
+  printOutlined(RT_X, RT_Y, line, ST77XX_YELLOW);
+}
+
+/* --- часы size 2, правый верх, с тёмной окантовкой --- */
+void drawTime() {
+  if (!timeValid) return;
+  uint32_t e = timeEpoch + (millis() - timeBaseMs) / 1000;
+  int h = (e / 3600) % 24;
+  int m = (e / 60) % 60;
+  static int     lastHM  = -1;
+  static uint8_t lastSrc = 0;
+  if (h * 100 + m == lastHM && timeSrc == lastSrc) return;
+  lastHM  = h * 100 + m;
+  lastSrc = timeSrc;
+
+  bgRestore(CLOCK_X - 4, CLOCK_Y - 2, CLOCK_TW + 8, 22);
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%02d:%02d", h, m);
+  printOutlined(CLOCK_X, CLOCK_Y, buf,
+                timeSrc == 1 ? ST77XX_GREEN : ST77XX_YELLOW);
+}
+
+/* --- статус-строка: телеметрия без фона, с окантовкой.
+       Во время скана — прогресс, во время flash — уже нарисована showMsg --- */
+void drawStatus() {
+  bool msgActive = msgUntil && (int32_t)(millis() - msgUntil) < 0;
+  if (msgActive && !scanning) return;     // flash showMsg ещё активна
+  bgRestore(0, ST_Y - 4, 320, 20);
+
+  tft.setTextSize(1);
+
+  if (scanning) {                         // прогресс скана вместо телеметрии
+    char buf[24];
+    snprintf(buf, sizeof(buf), "scan %d/%d", nScan, MAX_ST);
+    int w = strlen(buf) * 6;
+    printOutlined((320 - w) / 2, ST_Y, buf, COL_SKYBLUE);
+    return;
   }
-  if (have) {
-    int w = strlen(buf) * 12;
-    tft.setTextColor(ST77XX_MAGENTA, ST77XX_BLACK);
-    tft.setCursor(160 - w / 2, 5);
-    tft.print(buf);
-  }
+
+  const char* stStr = stereoShown ? "stereo" : "mono";
+
+  int al = abs(level10Disp);
+  char sL[20];
+  snprintf(sL, sizeof(sL), " L:%s%d.%d dB",
+           level10Disp < 0 ? "-" : "", al / 10, al % 10);
+
+  char sW[12];
+  snprintf(sW, sizeof(sW), " W:%d.%d%%", wam10 / 10, wam10 % 10);
+
+  int av = abs(volume);
+  char sV[12];
+  snprintf(sV, sizeof(sV), " V:%s%d.%d",
+           volume < 0 ? "-" : "", av / 10, av % 10);
+
+  int total = strlen(stStr) + strlen(sL) + strlen(sW) + strlen(sV);
+  int x = (320 - total * 6) / 2;
+  if (x < 2) x = 2;
+
+  printOutlined(x, ST_Y, stStr, stereoShown ? ST77XX_GREEN : ST77XX_ORANGE);
+  x += strlen(stStr) * 6;
+  printOutlined(x, ST_Y, sL, ST77XX_WHITE);
+  x += strlen(sL) * 6;
+  printOutlined(x, ST_Y, sW, wamColor());
+  x += strlen(sW) * 6;
+  printOutlined(x, ST_Y, sV, ST77XX_MAGENTA);
+}
+
+/* Сообщение в статус-строку: saved/deleted — красным, смена режима — голубым.
+   Через 2 с loop() возвращает телеметрию. */
+void showMsg(const char* s, uint16_t color) {
+  msgUntil = millis() + 2000;
+  bgRestore(0, ST_Y - 4, 320, 20);
+  int w = strlen(s) * 6;
+  int x = (320 - w) / 2;
+  if (x < 2) x = 2;
+  printOutlined(x, ST_Y, s, color);
 }
 
 void enterMode(ReceiverMode m) {
@@ -208,26 +352,44 @@ void enterMode(ReceiverMode m) {
   prefs.putUChar("mode", (uint8_t)m);
   prefs.end();
 
-  drawMode();
   rdsReset();
   drawPS();
   drawRT();
-  if (m == MODE_LIST && nStations) {
-    if (listIndex >= nStations) listIndex = 0;
-    currentFreq = stations[listIndex];
-    tefTune(currentFreq);
-    drawFreq(currentFreq);
-  } else if (m == MODE_SCANNED && nScan) {
-    if (scanIndex >= nScan) scanIndex = 0;
-    currentFreq = scanStations[scanIndex];
-    tefTune(currentFreq);
-    drawFreq(currentFreq);
-  } else if (m == MODE_VOLUME) {
-    tefSetVolume(volume);                            // зафиксировать известное состояние
+
+  char buf[34];
+  bool have = true;
+  switch (m) {
+    case MODE_LIST:
+      if (listIndex >= nStations) listIndex = 0;
+      if (nStations) {
+        currentFreq = stations[listIndex];
+        tefTune(currentFreq);
+        drawFreq(currentFreq);
+      }
+      snprintf(buf, sizeof(buf), "MODE: list %d/%d", listIndex + 1, nStations);
+      break;
+    case MODE_SCANNED:
+      if (scanIndex >= nScan) scanIndex = 0;
+      if (nScan && !scanning) {
+        currentFreq = scanStations[scanIndex];
+        tefTune(currentFreq);
+        drawFreq(currentFreq);
+      }
+      snprintf(buf, sizeof(buf), "MODE: scanned %d/%d", scanIndex + 1, nScan);
+      break;
+    case MODE_VOLUME:
+      tefSetVolume(volume);                    // зафиксировать известное состояние
+      snprintf(buf, sizeof(buf), "MODE: vol %s%d.%d dB",
+               volume < 0 ? "-" : "", abs(volume) / 10, abs(volume) % 10);
+      break;
+    default:
+      have = false;                            // free: без flash
   }
+  if (have) showMsg(buf, COL_SKYBLUE);         // вспышка режима на 2 с
+  else drawStatus();
 }
 
-void saveStation() {                     // одиночное короткое в free — как раньше
+void saveStation() {                     // одиночное короткое в free
   for (int i = 0; i < nStations; i++)
     if (stations[i] == currentFreq) { showMsg("already"); return; }
   if (nStations >= MAX_ST) { showMsg("list full"); return; }
@@ -243,6 +405,7 @@ void deleteCurrent() {                   // двойное короткое в l
   for (int k = *idx; k < n - 1; k++) curList()[k] = curList()[k + 1];
   (*curN())--;
   if (*idx >= *curN()) *idx = *curN() - 1;
+  if (*idx < 0) *idx = 0;                          // clamp вниз
   if (mode == MODE_LIST) saveList(); else saveScan();
   if (*curN()) {
     currentFreq = curList()[*idx];
@@ -250,7 +413,6 @@ void deleteCurrent() {                   // двойное короткое в l
     rdsReset();
     drawFreq(currentFreq);
   }
-  drawMode();
   showMsg("deleted");
 }
 
@@ -258,7 +420,6 @@ void clearList() {                       // пять коротких в list/sc
   *curN() = 0;
   *curIdx() = 0;
   if (mode == MODE_LIST) saveList(); else saveScan();
-  drawMode();
   showMsg("cleared");
 }
 
@@ -272,7 +433,6 @@ void dispatchPresses(int n) {            // разбор завершённой 
       break;
     case 2:
       if (mode == MODE_LIST || mode == MODE_SCANNED) deleteCurrent();
-      /* MODE_FREE: двойное не распознаётся */
       break;
     case 5:
       if (mode == MODE_LIST || mode == MODE_SCANNED) clearList();
@@ -286,10 +446,9 @@ void tefSetVolume(int16_t v) {
   if (v < VOL_MIN) v = VOL_MIN;
   if (v > VOL_MAX) v = VOL_MAX;
   uint16_t p = (uint16_t)(int16_t)v;
-  tefWrite(MOD_AUDIO, 10, &p, 1);        // AUDIO cmd 10 Set_Volume, значение в 0.1 дБ
+  tefWrite(MOD_AUDIO, 10, &p, 1);        // AUDIO cmd 10 Set_Volume, 0.1 дБ
   volume = v;
-  drawMode();
-  drawInfoRow();
+  drawStatus();
 }
 
 void tefSetMphSuppression(bool on) {
@@ -299,7 +458,7 @@ void tefSetMphSuppression(bool on) {
 }
 
 void startScan() {
-  nScan = 0;                             // список не пуст — очищаем и пишем заново
+  nScan = 0;
   saveScan();
   scanIndex = 0;
   scanPos = SCAN_MIN;
@@ -308,7 +467,7 @@ void startScan() {
   tefWrite(MOD_AUDIO, 11, &mute, 1);     // mute на время скана
   tefTune(scanPos);
   scanNextAt = millis() + SCAN_SETTLE_MS + 200;
-  drawMode();
+  drawStatus();                          // прогресс scan x/50
 }
 
 void scanStep() {                        // вызывать из loop(), один шаг за вызов
@@ -321,7 +480,7 @@ void scanStep() {                        // вызывать из loop(), оди
   if (tefRead(MOD_FM, 128, q, 7)) {
     int level10 = (int16_t)q[1];
     if (level10 >= SCAN_MIN_LEVEL) {
-      bool dup = false;                  // защита от дублей по соседним шагам
+      bool dup = false;
       for (int i = 0; i < nScan; i++)
         if (abs((int)scanStations[i] - scanPos) < 5) { dup = true; break; }
       if (!dup && nScan < MAX_ST) scanStations[nScan++] = scanPos;
@@ -341,11 +500,11 @@ void scanStep() {                        // вызывать из loop(), оди
       rdsReset();
       drawFreq(currentFreq);
     }
-    drawMode();
+    drawStatus();
   } else {
     tefTune(scanPos);
     scanNextAt = now + SCAN_SETTLE_MS;
-    drawMode();                          // прогресс scan x/50
+    drawStatus();                        // прогресс scan x/50
   }
 }
 
@@ -356,26 +515,11 @@ void scanStep() {                        // вызывать из loop(), оди
 #define BLE_TX_UUID  "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"   // notify -> телефон
 #define BLE_RX_UUID  "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"   // write  <- телефон
 
-/* ===== RDS: буферы объявлены здесь, выше bleExecCommand ===== */
-char    rdsPS[9];        // PS: название станции, 8 символов
-char    rdsRT[65];       // RadioText: до 64 символов
-uint8_t psSeen = 0;      // маска принятых пар символов PS
-bool    rdsPSDirty = false, rdsRTDirty = false;
-
-/* ===== Часы: источник — приложение (BLE) или RDS CT ===== */
-uint32_t timeEpoch  = 0;      // секунд с 1970-01-01 (местное время)
-uint32_t timeBaseMs = 0;      // millis() в момент установки timeEpoch
-bool     timeValid  = false;
-uint8_t  timeSrc    = 0;      // 1 = приложение, 2 = RDS CT
-bool     ctOnce     = false;  // первый принятый CT применяем сразу
-uint32_t ctLastMs   = 0;
-
 BLEServer*         bleServer = nullptr;
 BLECharacteristic* bleTx     = nullptr;
 bool               bleConnected = false;
 
-/* Команды из BLE-таски: кольцевая очередь вместо одного буфера,
-   чтобы вторая команда не затирала первую (GET vs RDS?) */
+/* Команды из BLE-таски: кольцевая очередь */
 #define BLE_CMD_Q  8
 #define BLE_CMD_SZ 64
 char    bleCmdQ[BLE_CMD_Q][BLE_CMD_SZ];
@@ -393,13 +537,13 @@ void bleSend(const String& s) {                   // ответ телефону
 
 void bleSendList(const char* tag, uint32_t* arr, int n) {  // список частот по запросу
   if (!n) { bleSend(String(tag) + "=EMPTY"); return; }
-  bleSend(String(tag) + "=N:" + n);          // шапка: количество станций
+  bleSend(String(tag) + "=N:" + n);
   String part = String(tag) + "=D:";
   bool first = true;
   for (int i = 0; i < n; i++) {
     String item = String(arr[i]);
     int add = item.length() + (first ? 0 : 1);
-    if (part.length() + add > 60) {          // порция не длиннее 60 байт (запас под MTU 23)
+    if (part.length() + add > 60) {
       bleSend(part);
       part = String(tag) + "=D:";
       first = true;
@@ -410,7 +554,7 @@ void bleSendList(const char* tag, uint32_t* arr, int n) {  // список ча�
     first = false;
   }
   if (!first) bleSend(part);
-  bleSend(String(tag) + "=E");               // маркер конца списка
+  bleSend(String(tag) + "=E");
 }
 
 class BleServerCB : public BLEServerCallbacks {
@@ -420,7 +564,7 @@ class BleServerCB : public BLEServerCallbacks {
   }
   void onDisconnect(BLEServer*) override {
     bleConnected = false;
-    BLEDevice::startAdvertising();                // снова быть на виду
+    BLEDevice::startAdvertising();
     Serial.println("[BLE] отключено, реклама пошла");
   }
 };
@@ -431,7 +575,7 @@ class BleRxCB : public BLECharacteristicCallbacks {
     if (!v.length()) return;
     portENTER_CRITICAL(&bleMux);
     uint8_t next = (bleCmdHead + 1) % BLE_CMD_Q;
-    if (next != bleCmdTail) {                    // очередь не переполнилась
+    if (next != bleCmdTail) {
       size_t n = v.length() < BLE_CMD_SZ - 1 ? v.length() : BLE_CMD_SZ - 1;
       memcpy(bleCmdQ[bleCmdHead], v.c_str(), n);
       bleCmdQ[bleCmdHead][n] = 0;
@@ -478,8 +622,9 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
-  if (s.startsWith("VOL")) {
-    String a = s.substring(3); a.trim();
+  /* Точный префикс — "VOL?" больше не превратится в vol=0 */
+  if (s == "VOL" || s.startsWith("VOL ")) {
+    String a = s.substring(s == "VOL" ? 3 : 4); a.trim();
     if (a.length()) {
       if (a[0] == '+' || a[0] == '-') tefSetVolume(volume + a.toInt());
       else                            tefSetVolume(a.toInt());
@@ -524,16 +669,15 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
-  // === ПРАВКА 2: GOTO — тап по станции из приложения ===
-  if (s.startsWith("GOTO ")) {
+  if (s.startsWith("GOTO ")) {                     // тап по станции из приложения
     int f = s.substring(5).toInt();
     if (f < FREQ_MIN || f > FREQ_MAX) { bleSend("ERR FREQ"); return; }
     if (scanning) { bleSend("BUSY SCAN"); return; }
     if (mode == MODE_LIST || mode == MODE_SCANNED) {
-      int n = *curN();                          // синхронизировать индекс, чтобы
-      for (int i = 0; i < n; i++)               // валкодер продолжил с этой станции
+      int n = *curN();
+      for (int i = 0; i < n; i++)
         if (curList()[i] == (uint32_t)f) { *curIdx() = i; break; }
-      drawMode();
+      drawStatus();
     }
     currentFreq = f;
     tefTune(currentFreq);
@@ -557,7 +701,7 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
       if (*idx < 0)  *idx = n - 1;
       if (*idx >= n) *idx = 0;
       currentFreq = curList()[*idx];
-      drawMode(); tefTune(currentFreq); rdsReset(); drawFreq(currentFreq);
+      tefTune(currentFreq); rdsReset(); drawFreq(currentFreq);
       bleSend(String("OK ") + modeName(mode) + " " + (*idx + 1) + "/" + n);
     } else {
       int nf = currentFreq + d * STEP_100K;
@@ -572,9 +716,8 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
-  // === ПРАВКА 1: SAVE из любого режима, ответ в формате LIST= ===
-  if (s == "SAVE") {
-    saveStation();                              // было: только из MODE_FREE
+  if (s == "SAVE") {                               // сохранение из любого режима
+    saveStation();
     bleSend(String("LIST=") + nStations);
     return;
   }
@@ -586,13 +729,12 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
   }
 
   if (s == "GET") {
-    // два коротких пакета: каждый влезает в минимальный MTU (20 байт полезной нагрузки)
     bleSend(String("MODE=") + modeName(mode) + " FREQ=" + currentFreq);
     bleSend(String("VOL=") + volume + " LIST=" + nStations + " SCAN=" + nScan);
     return;
   }
 
-  if (s.startsWith("TIME=")) {              // TIME=YYYY-MM-DD HH:MM:SS (местное время телефона)
+  if (s.startsWith("TIME=")) {              // TIME=YYYY-MM-DD HH:MM:SS (местное)
     int y, mo, d, h, mi, se;
     if (sscanf(s.substring(5).c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) == 6
         && y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31
@@ -609,7 +751,7 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
-  if (s == "RDS?") {                              // ответ по запросу приложения
+  if (s == "RDS?") {
     String ps;
     for (int i = 0; i < 8; i++) ps += rdsPS[i];
     ps.trim();
@@ -618,17 +760,17 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
-  if (s == "LIST?") {                             // содержимое списка list
+  if (s == "LIST?") {
     bleSendList("LIST", stations, nStations);
     return;
   }
 
-  if (s == "SCAN?") {                             // содержимое списка scanned
+  if (s == "SCAN?") {
     bleSendList("SCAN", scanStations, nScan);
     return;
   }
 
-  if (s == "LISTS?") {                            // оба списка подряд: LIST, затем SCAN
+  if (s == "LISTS?") {
     bleSendList("LIST", stations, nStations);
     bleSendList("SCAN", scanStations, nScan);
     return;
@@ -639,13 +781,16 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
 
 void bleSetup() {
   BLEDevice::init(BLE_NAME);
-  BLEDevice::setMTU(517);              // локальный MTU ESP: без этого остаются 23 байта
+  BLEDevice::setMTU(517);
   bleServer = BLEDevice::createServer();
   bleServer->setCallbacks(new BleServerCB());
 
   BLEService* svc = bleServer->createService(BLE_SVC_UUID);
 
   bleTx = svc->createCharacteristic(BLE_TX_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+#if ESP_ARDUINO_VERSION_MAJOR < 3
+  bleTx->addDescriptor(new BLE2902());   // CCCD для подписки на notify (core 2.x)
+#endif
 
   BLECharacteristic* rx = svc->createCharacteristic(
       BLE_RX_UUID, BLECharacteristic::PROPERTY_WRITE);
@@ -659,7 +804,6 @@ void bleSetup() {
   Serial.println("[BLE] реклама: " BLE_NAME);
 }
 
-
 /* ================= RDS ================= */
 
 char rdsChar(uint8_t c) {                 // символ по таблице G0 стандарта RDS
@@ -671,25 +815,25 @@ char rdsChar(uint8_t c) {                 // символ по таблице G0
 void rdsReset() {
   for (uint8_t i = 0; i < 8;  i++) rdsPS[i] = ' ';
   for (uint8_t i = 0; i < 65; i++) rdsRT[i] = 0;
-  rdsPS[8] = 0;                           // страховка: терминатор за 8-м символом
+  rdsPS[8] = 0;
   psSeen = 0;
 }
 
 void applyRDSCt(uint16_t B, uint16_t C, uint16_t D) {  // группа 4A: Clock Time
   if (bleConnected) return;                     // подключено приложение — время от него
-  if (ctOnce && millis() - ctLastMs < 60000) return;  // не чаще раза в минуту
+  if (ctOnce && millis() - ctLastMs < 60000) return;
 
-  uint32_t mjd = ((uint32_t)(B & 0x0003) << 15) | (C >> 1);   // 2 бита из B + 15 из C
-  uint8_t  hh  = ((C & 0x0001) << 4) | ((D >> 12) & 0x0F);    // 1 бит из C + 4 из D
-  uint8_t  mm  = (D >> 6) & 0x3F;                             // 6 бит минут
-  int      off = (D & 0x1F) * 30;                // смещение, минуты; бит 5 — знак
+  uint32_t mjd = ((uint32_t)(B & 0x0003) << 15) | (C >> 1);
+  uint8_t  hh  = ((C & 0x0001) << 4) | ((D >> 12) & 0x0F);
+  uint8_t  mm  = (D >> 6) & 0x3F;
+  int      off = (D & 0x1F) * 30;
   if (D & 0x0020) off = -off;
 
   if (hh > 23 || mm > 59) return;
   if (mjd < 58844 || mjd > 64000) return;       // здравые пределы: 2020..2093
 
   ctOnce = true; ctLastMs = millis();
-  int64_t sec = (int64_t)(mjd - 40587) * 86400LL + hh * 3600LL + mm * 60LL; // UTC
+  int64_t sec = (int64_t)(mjd - 40587) * 86400LL + hh * 3600LL + mm * 60LL;
   sec += off * 60;                              // UTC + смещение = местное время
   timeEpoch  = (uint32_t)sec;
   timeBaseMs = millis();
@@ -703,8 +847,8 @@ void pollRDS() {
   if (!(r[0] & 0x8000)) return;           // RDS не синхронизирован
 
   uint16_t B = r[2], C = r[3], D = r[4];
-  uint8_t grp = (B >> 12) & 0x0F;         // тип группы
-  uint8_t ver = (B >> 11) & 0x01;         // 0 = вариант A
+  uint8_t grp = (B >> 12) & 0x0F;
+  uint8_t ver = (B >> 11) & 0x01;
 
   // группа 0A: PS — название станции, 4 пары символов из блока D
   if (grp == 0 && ver == 0) {
@@ -713,22 +857,24 @@ void pollRDS() {
     if (c1) rdsPS[i]     = c1;
     if (c2) rdsPS[i + 1] = c2;
     psSeen |= 1 << (i / 2);
-    if (psSeen == 0x0F) rdsPSDirty = true;   // собраны все 8 символов
+    if (psSeen == 0x0F) rdsPSDirty = true;
   }
 
-  // группа 2A: RadioText — 4 символа на сегмент (2 из C, 2 из D)
+  // группа 2A: RadioText — 4 символа на сегмент
   if (grp == 2 && ver == 0) {
     uint8_t i = (B & 0x0F) * 4;
     char c[4] = { rdsChar(C >> 8), rdsChar(C & 0xFF),
                   rdsChar(D >> 8), rdsChar(D & 0xFF) };
-    for (uint8_t k = 0; k < 4 && c[k]; k++) rdsRT[i + k] = c[k];
+    /* Терминатор после каждого сегмента — старый хвост не остаётся */
+    uint8_t k = 0;
+    for (; k < 4 && c[k]; k++) rdsRT[i + k] = c[k];
+    rdsRT[i + k] = 0;
     rdsRTDirty = true;
   }
 
   // группа 4A: Clock Time — станция передаёт её раз в минуту
   if (grp == 4 && ver == 0) applyRDSCt(B, C, D);
 }
-
 
 // ================= TEF6686: низкий уровень =================
 
@@ -757,9 +903,8 @@ bool tefRead(uint8_t module, uint8_t cmd, uint16_t *data, uint8_t n) {
 bool tefGetStereo() {
   uint16_t s;
   if (!tefRead(MOD_FM, 133, &s, 1)) return false;
-  return (s & 0x8000);        // бит 15 — стерео, бит 14 — цифровой канал (6688/6689)
+  return (s & 0x8000);
 }
-
 
 uint16_t opStatus() {
   uint16_t s = 0xFFFF;
@@ -770,9 +915,7 @@ uint16_t opStatus() {
 void waitStatus(uint16_t want, const char *label) {
   uint32_t t0 = millis();
   while (millis() - t0 < 2000) {
-    if (opStatus() == want) {
-      return;
-    }
+    if (opStatus() == want) return;
     delay(10);
   }
   Serial.printf("[TEF] статус %u не дождались (%s)\n", want, label);
@@ -814,7 +957,7 @@ void tefInit() {
 
 volatile int32_t encoderPos = 0;
 volatile int8_t  encState = 0;
-volatile int8_t  encAccum = 0;   // накопитель переходов внутри одного детента
+volatile int8_t  encAccum = 0;
 
 const int8_t ENC_TABLE[16] = {
    0, -1,  1,  0,
@@ -835,8 +978,7 @@ void encoderISR() {
   }
 }
 
-
-// ================= Дисплей =================
+// ================= Дисплей: цвет WAM =================
 
 uint16_t wamColor() {
   if (wamState == WAM_BAD) return ST77XX_RED;
@@ -844,128 +986,25 @@ uint16_t wamColor() {
   return ST77XX_YELLOW;
 }
 
-/* --- частота size 7, по центру по фактической ширине текста --- */
-void drawFreq(int freq10kHz) {
-  tft.fillRect(0, FREQ_FIELD_Y, 320, FREQ_FIELD_H, ST77XX_BLACK);
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%d.%02d", freq10kHz / 100, freq10kHz % 100);
-  int w = strlen(buf) * 42;              // size 7: ячейка 42x56
-  tft.setTextSize(7);
-  tft.setTextColor(wamColor(), ST77XX_BLACK);
-  tft.setCursor((320 - w) / 2, FREQ_CURSOR_Y);
-  tft.print(buf);
-}
-
-/* --- часы size 4 под частотой, по центру --- */
-void drawTime() {
-  if (!timeValid) return;
-  uint32_t e = timeEpoch + (millis() - timeBaseMs) / 1000;
-  int h = (e / 3600) % 24;
-  int m = (e / 60) % 60;
-  static int     lastHM  = -1;
-  static uint8_t lastSrc = 0;
-  if (h * 100 + m == lastHM && timeSrc == lastSrc) return;  // смена минуты ИЛИ источника
-  lastHM  = h * 100 + m;
-  lastSrc = timeSrc;
-
-  tft.fillRect(88, CLOCK_Y - 2, 144, 38, ST77XX_BLACK);
-  tft.setTextSize(4);
-  tft.setTextColor(timeSrc == 1 ? ST77XX_GREEN : ST77XX_YELLOW, ST77XX_BLACK);
-  tft.setCursor(100, CLOCK_Y);           // 5 символов * 24 px = 120, центр экрана
-  tft.printf("%02d:%02d", h, m);
-
-  if (timeSrc == 2) {                    // индекс источника: RDS CT
-    tft.setTextSize(1);
-    tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
-    tft.setCursor(88, CLOCK_Y + 26);
-    tft.print("ct");
-  }
-}
-
-/* --- инфострока size 2, отцентрирована по суммарной ширине сегментов --- */
-void drawInfoRow() {
-  tft.fillRect(0, INFO_Y, 320, 16, ST77XX_BLACK);
-  tft.setTextSize(2);
-
-  const char* stStr = stereoShown ? "stereo" : "mono";
-
-  int a = abs(level10Disp);
-  char sL[20];
-  snprintf(sL, sizeof(sL), " L%s%d.%d",
-           level10Disp < 0 ? "-" : "", a / 10, a % 10);
-
-  char sW[20];
-  snprintf(sW, sizeof(sW), " W%d.%d", wam10 / 10, wam10 % 10);
-
-  int av = abs(volume);
-  char sV[20];
-  snprintf(sV, sizeof(sV), " V%s%d.%d",
-           volume < 0 ? "-" : "", av / 10, av % 10);
-
-  int total = strlen(stStr) + strlen(sL) + strlen(sW) + strlen(sV);
-  total *= 12;
-  int x = (320 - total) / 2;             // центр всей строки
-  if (x < 0) x = 0;                      // страховка от вылета за край
-
-  tft.setCursor(x, INFO_Y);
-  tft.setTextColor(stereoShown ? ST77XX_GREEN : ST77XX_ORANGE, ST77XX_BLACK);
-  tft.print(stStr);
-
-  tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
-  tft.print(sL);
-
-  tft.setTextColor(wamColor(), ST77XX_BLACK);
-  tft.print(sW);
-
-  tft.setTextColor(ST77XX_MAGENTA, ST77XX_BLACK);
-  tft.print(sV);
-}
-
-/* --- PS: голубой, size 1, y = 158 --- */
-void drawPS() {
-  tft.fillRect(0, PS_Y, 320, 26, ST77XX_BLACK);
-  tft.setTextSize(1);
-  tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
-  tft.setCursor(20, PS_Y);
-  tft.print(rdsPS);
-}
-
-/* --- RadioText: жёлтый, size 1, обрезка по ширине --- */
-void drawRT() {
-  tft.fillRect(0, RT_Y, 320, 12, ST77XX_BLACK);
-  tft.setTextSize(1);
-  tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
-  tft.setCursor(20, RT_Y);
-  const char* p = rdsRT;
-  while (*p == ' ') p++;                 // отступ от ведущих пробелов
-  size_t n = strlen(p);
-  if (n > RT_MAXCH) n = RT_MAXCH;
-  char line[RT_MAXCH + 1];
-  memcpy(line, p, n);
-  line[n] = 0;
-  tft.print(line);
-}
-
+/* RDS-пуш в приложение — флаги захватываются ДО сброса */
 void updateRdsDisplay() {
-  if (rdsPSDirty) {
-    rdsPSDirty = false;
-    if (msgUntil <= millis()) drawPS();  // не перекрывать сообщение saved/deleted
-  }
-  if (rdsRTDirty) {
-    rdsRTDirty = false;
-    drawRT();
-  }
+  bool psDirty = rdsPSDirty, rtDirty = rdsRTDirty;
+  rdsPSDirty = false;
+  rdsRTDirty = false;
 
-  // === ПРАВКА 3: RDS-пуш в приложение, троттлинг раз в секунду ===
+  if (psDirty) {
+    if (msgUntil == 0 || (int32_t)(millis() - msgUntil) >= 0) drawPS();
+  }
+  if (rtDirty) drawRT();
+
   static uint32_t lastRdsPush = 0;
-  if (bleConnected && millis() - lastRdsPush > 1000 && (rdsPSDirty || rdsRTDirty)) {
+  if (bleConnected && millis() - lastRdsPush > 1000 && (psDirty || rtDirty)) {
     lastRdsPush = millis();
     String ps; for (int i = 0; i < 8; i++) ps += rdsPS[i]; ps.trim();
     String rt(rdsRT); rt.trim();
     bleSend("RDS=NAME=" + ps + "|TEXT=" + rt);
   }
 }
-
 
 void setup() {
   Serial.begin(921600);
@@ -976,13 +1015,10 @@ void setup() {
 
   tft.init(240, 320);
   tft.invertDisplay(false);
-  tft.setRotation(1);  // Поворот на 90 градусов
+  tft.setRotation(1);
 
-  // Итоговая ориентация: вариант 7 из теста — MX|MV|MY (0xE0)
   uint8_t madctl = ST77XX_MADCTL_MX | ST77XX_MADCTL_MV | ST77XX_MADCTL_MY;
   tft.sendCommand(ST77XX_MADCTL, &madctl, 1);
-
-  tft.fillScreen(ST77XX_BLACK);
 
   Wire.begin();
   Wire.setClock(400000);
@@ -1000,11 +1036,10 @@ void setup() {
   currentFreq = prefs.getInt("cur", currentFreq);
   mode = (ReceiverMode)prefs.getUChar("mode", (uint8_t)MODE_FREE);
   if (mode > MODE_VOLUME) mode = MODE_FREE;          // защита от мусора в NVS
-
   prefs.end();
 
   tefInit();
-  tefSetMphSuppression(mphSuppression);              // iMS: применить сохранённое состояние
+  tefSetMphSuppression(mphSuppression);
 
   loadList();
   if (listIndex >= nStations) listIndex = 0;
@@ -1024,19 +1059,18 @@ void setup() {
 
   rdsReset();
 
+  bgRestore(0, 0, 320, 240);          // один полный вывод фона
   drawFreq(currentFreq);
-  drawMode();         // шапка: режим + счётчик (часы появятся, когда придёт время)
-  drawInfoRow();      // инфострока: stereo/mono | L | W | V
   drawPS();
   drawRT();
+  drawStatus();                       // телеметрия (часы появятся, когда придёт время)
   bleSetup();
-  vTaskPrioritySet(NULL, 3);   // loopTask: 1 -> 3
-
+  vTaskPrioritySet(NULL, 3);          // loopTask: 1 -> 3
 }
 
 void loop() {
-  // --- Отложенная запись частоты в NVS (не чаще раза в 5 с после остановки) ---
-  if (stateSaveAt && millis() > stateSaveAt) {
+  // --- Отложенная запись частоты в NVS (безопасно к переполнению millis) ---
+  if (stateSaveAt && (int32_t)(millis() - stateSaveAt) >= 0) {
     stateSaveAt = 0;
     prefs.begin("fm", false);
     prefs.putInt("cur", currentFreq);
@@ -1053,7 +1087,7 @@ void loop() {
     bleExecCommand(local);
   }
 
-  // --- Валкодер -> частота ---
+  // --- Валкодер -> частота/громкость/список ---
   static int32_t lastPos = 0;
   static uint32_t lastTuneMs = 0;
   static bool freqDirty = false;
@@ -1072,21 +1106,18 @@ void loop() {
     } else if (mode == MODE_LIST || mode == MODE_SCANNED) {
       int* idx = curIdx();
       int n = *curN();
-      if (n > 0) {                       // листаем активный список
+      if (n > 0) {
         *idx += delta * ENC_INVERT;
         if (*idx < 0) *idx = n - 1;
         if (*idx >= n) *idx = 0;
         currentFreq = curList()[*idx];
-        drawMode();                      // обновить счётчик x/y
         tefTune(currentFreq);
         rdsReset();
-        drawPS();
-        drawRT();
         freqDirty = true;
-        stateSaveAt = millis() + 5000;   // запомнить выбранную станцию
+        stateSaveAt = millis() + 5000;
         Serial.printf("[list] idx=%d f=%u\n", *idx, currentFreq);
       }
-    } else {                             // free: свободная перестройка — как было
+    } else {                             // free: свободная перестройка
       int newFreq = currentFreq + delta * STEP_100K * ENC_INVERT;
       if (newFreq < FREQ_MIN) newFreq = FREQ_MIN;
       if (newFreq > FREQ_MAX) newFreq = FREQ_MAX;
@@ -1108,6 +1139,7 @@ void loop() {
     lastDraw = millis();
     freqDirty = false;
     drawFreq(currentFreq);
+    drawPS();                            // частота и PS в одной зоне — обновить PS
   }
 
   // --- Кнопка: серия коротких + переключение режимов удержанием ---
@@ -1124,10 +1156,9 @@ void loop() {
       btnHeldDone = false;
     } else {                             // отпущена
       if (!btnHeldDone && nowBtn - swPressTime <= SHORT_MAX_MS) {
-        pressCount++;                    // короткое нажатие в серию
+        pressCount++;
         lastRelease = nowBtn;
       }
-      // нажатие длиннее SHORT_MAX_MS, но короче HOLD_SWITCH_MS — игнорируется
     }
     swPrevStable = swStable;
   }
@@ -1136,7 +1167,7 @@ void loop() {
   if (!swStable) {
     if (!btnHeldDone && nowBtn - swPressTime >= HOLD_SWITCH_MS) {
       btnHeldDone = true;
-      pressCount = 0;                    // это уже жест удержания, серию сбрасываем
+      pressCount = 0;
       lastSwitchAt = nowBtn;
       enterMode((ReceiverMode)((mode + 1) % 4));
     } else if (btnHeldDone && nowBtn - lastSwitchAt >= HOLD_SWITCH_MS) {
@@ -1153,9 +1184,9 @@ void loop() {
 
   scanStep();                            // шаг сканера, если идёт скан
 
-  if (msgUntil && millis() > msgUntil) { // возврат PS после saved/deleted
+  if (msgUntil && (int32_t)(millis() - msgUntil) >= 0) { // возврат телеметрии
     msgUntil = 0;
-    drawPS();
+    drawStatus();
   }
 
   static uint32_t lastRDS = 0;
@@ -1181,9 +1212,9 @@ void loop() {
                : (wam10 <= WAM_OK_TH)   ? WAM_OK
                : WAM_BAD;
 
-      bool stereoNow = tefGetStereo();   // читаем через общую функцию
+      bool stereoNow = tefGetStereo();
 
-      // --- Защёлка стерео: показываем только после 2 с непрерывного подтверждения ---
+      // --- Защёлка стерео: показываем после 2 с непрерывного подтверждения ---
       static uint32_t stereoSeenMs = 0;
 
       if (millis() - lastTuneCmd < 1000) {
@@ -1193,7 +1224,7 @@ void loop() {
         if (millis() - stereoSeenMs >= 2000) stereoShown = true;
       } else {
         stereoSeenMs = 0;
-        stereoShown = false;              // моно показываем сразу, без задержки
+        stereoShown = false;              // моно показываем сразу
       }
 
       static WamState lastWam = WAM_OK;
@@ -1207,9 +1238,9 @@ void loop() {
         lastLevel = level10Disp;
         lastVol = volume;
         drawFreq(currentFreq);           // перекрасить частоту под новое WAM
-        drawInfoRow();
+        drawPS();
+        drawStatus();
       }
     }
   }
-
 }
