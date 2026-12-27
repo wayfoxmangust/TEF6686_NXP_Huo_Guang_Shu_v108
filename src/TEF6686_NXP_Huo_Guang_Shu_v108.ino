@@ -8,6 +8,12 @@
  *  v109: ответы OK на смену режима и на UP/DOWN в списках теперь
  *  содержат FREQ=... — приложение всегда узнаёт текущую частоту
  *  сразу, без повторного GET.
+ *
+ *  v110: вращение валкодера теперь пушит частоту в приложение
+ *  во всех режимах (free, list, scanned): FREQ=... (в списках
+ *  с LIST=x/N или SCAN=x/N). Пуш троттлирован до 5 сообщений/с
+ *  при вращении + финальный пакет через 250 мс тишины, чтобы
+ *  приложение получило точное конечное положение.
  */
 
 #include <Wire.h>
@@ -109,6 +115,11 @@ const uint16_t STEREO_ON_MS  = 2000;
 const uint16_t STEREO_OFF_MS = 5000;
 /* Перерисовка уровня: только при изменении >= 1 дБ */
 const int LVL_STEP10 = 10;
+
+/* Пуш частоты в BLE: не чаще 5 сообщений/с при вращении,
+   финальный пакет — после 250 мс тишины валкодера */
+const uint32_t FREQ_PUSH_MIN_MS = 200;   // троттлинг активного вращения
+const uint32_t FREQ_PUSH_IDLE_MS = 250;  // тишина = последнее положение долетело
 
 uint32_t msgUntil = 0;
 uint32_t freqRestoreAt = 0;        // когда вернуть частоту в своё поле
@@ -1240,6 +1251,11 @@ void loop() {
   static uint32_t lastTuneMs = 0;
   static bool freqDirty = false;
 
+  /* v110: состояние BLE-пуша частоты при вращении валкодера */
+  static uint32_t lastFreqPushMs = 0;   // момент последнего пуша
+  static bool     bleFreqPending = false;
+  static uint32_t lastEncMoveMs = 0;    // момент последнего шага валкодера
+
   int32_t pos;
   noInterrupts(); pos = encoderPos; interrupts();
   int32_t delta = pos - lastPos;
@@ -1266,6 +1282,8 @@ void loop() {
         drawListCounter();               // счётчик следит за позицией
         freqDirty = true;
         stateSaveAt = millis() + 5000;
+        bleFreqPending = true;           // v110: частота уйдёт в приложение
+        lastEncMoveMs = millis();
         Serial.printf("[list] idx=%d f=%u\n", *idx, currentFreq);
       }
     } else {                             // free: свободная перестройка
@@ -1280,6 +1298,27 @@ void loop() {
           lastTuneMs = millis();
           tefTune(currentFreq);
         }
+        bleFreqPending = true;           // v110: частота уйдёт в приложение
+        lastEncMoveMs = millis();
+      }
+    }
+  }
+
+  // v110: пуш частоты в приложение — не чаще 5 сообщений/с при вращении,
+  // плюс финальный пакет через 250 мс тишины: приложение получит
+  // последнее положение, а не промежуточное
+  if (bleFreqPending) {
+    bool canPush = (millis() - lastFreqPushMs > FREQ_PUSH_MIN_MS) ||
+                   (millis() - lastEncMoveMs > FREQ_PUSH_IDLE_MS);
+    if (canPush) {
+      bleFreqPending = false;
+      lastFreqPushMs = millis();
+      if (mode == MODE_LIST || mode == MODE_SCANNED) {
+        bleSend(String("FREQ=") + currentFreq + " " +
+                (mode == MODE_LIST ? "LIST=" : "SCAN=") +
+                (*curIdx() + 1) + "/" + *curN());
+      } else if (mode != MODE_VOLUME) {
+        bleSend(String("FREQ=") + currentFreq);
       }
     }
   }
