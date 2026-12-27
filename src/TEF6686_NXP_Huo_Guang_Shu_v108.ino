@@ -4,6 +4,10 @@
  *  станции в списке). Гистерезис стерео/WAM/уровня, RadioText —
  *  по завершению цикла RDS. Рядом со скетчем должен лежать
  *  bg_320x240.h (массив bg[320*240], RGB565).
+ *
+ *  v109: ответы OK на смену режима и на UP/DOWN в списках теперь
+ *  содержат FREQ=... — приложение всегда узнаёт текущую частоту
+ *  сразу, без повторного GET.
  */
 
 #include <Wire.h>
@@ -703,7 +707,9 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     else if (a == "3")    m = MODE_VOLUME;
     else { bleSend("ERR MODE"); return; }
     enterMode(m);
-    bleSend(String("OK ") + modeName(m));
+    /* v109: частота в ответе — приложение узнаёт станцию сразу после
+       входа в список, без повторного GET */
+    bleSend(String("OK ") + modeName(m) + " FREQ=" + currentFreq);
     return;
   }
 
@@ -781,7 +787,10 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
       if (*idx >= n) *idx = 0;
       tuneTo(curList()[*idx]);
       drawListCounter();
-      bleSend(String("OK ") + modeName(mode) + " " + (*idx + 1) + "/" + n);
+      /* v109: частота в ответе — приложение позиционирует курсор
+         по списку сразу, не дожидаясь ответа на GET */
+      bleSend(String("OK ") + modeName(mode) + " " + (*idx + 1) + "/" + n
+              + " FREQ=" + currentFreq);
     } else {
       int nf = currentFreq + d * STEP_100K;
       if (nf < FREQ_MIN) nf = FREQ_MIN;
@@ -851,11 +860,11 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
-if (s == "SCAN?") {
+  if (s == "SCAN?") {
     if (!scanning) bleSend("SCAN IDLE");     // скан не идёт — список финален
     bleSendList("SCAN", scanStations, nScan);
     return;
-}
+  }
 
   if (s == "LISTS?") {
     bleSendList("LIST", stations, nStations);
