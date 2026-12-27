@@ -851,10 +851,11 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
-  if (s == "SCAN?") {
+if (s == "SCAN?") {
+    if (!scanning) bleSend("SCAN IDLE");     // скан не идёт — список финален
     bleSendList("SCAN", scanStations, nScan);
     return;
-  }
+}
 
   if (s == "LISTS?") {
     bleSendList("LIST", stations, nStations);
