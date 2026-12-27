@@ -2,8 +2,9 @@
  *  Раскладка v7.1: зона частоты и зона поля режима — 200 px,
  *  часы в правом углу живут независимо (не гаснут при смене
  *  станции в списке). Гистерезис стерео/WAM/уровня, RadioText —
- *  по завершению цикла RDS. Рядом со скетчем должен лежать
- *  bg_320x240.h (массив bg[320*240], RGB565).
+ *  по завершению цикла RDS. Рядом со скетчем должны лежать
+ *  bg_320x240_1.h ... bg_320x240_5.h (массивы bg_320x240_N[320*240],
+ *  RGB565).
  *
  *  v109: ответы OK на смену режима и на UP/DOWN в списках теперь
  *  содержат FREQ=... — приложение всегда узнаёт текущую частоту
@@ -14,6 +15,16 @@
  *  с LIST=x/N или SCAN=x/N). Пуш троттлирован до 5 сообщений/с
  *  при вращении + финальный пакет через 250 мс тишины, чтобы
  *  приложение получило точное конечное положение.
+ *
+ *  v111: сменные фоны. bg_320x240_1 — базовый. Авто-логика:
+ *   - установка станции -> bg1, отсчёт 5 с заново;
+ *   - стерео и уровень >= 50: через 5 с -> bg3, ещё через 10 с -> bg5;
+ *   - моно (или стерео при 40..50): через 5 с -> bg2;
+ *   - уровень < 40: bg3 немедленно, без ожидания;
+ *   - смена режима -> bg1 немедленно.
+ *  BLE: BG=N | BG NEXT | BG? | BG AUTO (ручной выбор отключает
+ *  авто-переключение, BG AUTO возвращает его). Выбор сохраняется
+ *  в NVS и восстанавливается при старте.
  */
 
 #include <Wire.h>
@@ -28,7 +39,26 @@
   #include <BLE2902.h>      // CCCD для notify (core 2.x; в 3.x добавляется сам)
 #endif
 
-#include "bg_320x240.h"     // const uint16_t bg[320*240] — фон, ~150 КБ во flash
+#include "bg_320x240_1.h"   // const uint16_t bg_320x240_1[320*240] — базовый
+#include "bg_320x240_2.h"
+#include "bg_320x240_3.h"
+#include "bg_320x240_4.h"
+#include "bg_320x240_5.h"
+
+const uint16_t* const bgList[5] = {
+  bg_1, bg_2, bg_3, bg_4, bg_5
+};
+uint8_t bgIndex  = 0;       // текущий фон: 0 = bg_1 ... 4 = bg_5
+bool    bgManual = false;   // фон задан вручную через BLE — авто-логика не трогает
+
+/* Авто-фон по качеству приёма */
+const int      BG_LVL_STRONG = 500;  // 50 дБ — стерео-ветка (уровень в 0.1 дБ)
+const int      BG_LVL_WEAK   = 400;  // 40 дБ — ниже считается слабым приёмом
+const uint32_t BG_T1_MS      = 5000; // 5 с после установки станции
+const uint32_t BG_T2_MS      = 10000;// 10 с на bg3 до перехода на bg5
+
+uint32_t bgTuneAt   = 0;   // millis() последней установки станции
+uint32_t bgStage3At = 0;   // момент перехода на bg3; 0 = стадия не активна
 
 /* ===== Пины ===== */
 #define ENC_A   1
@@ -196,6 +226,9 @@ void clearList();
 void dispatchPresses(int n);
 void bleSend(const String& s);
 void bgRestore(int x, int y, int w, int h);
+void bgSelect(uint8_t idx);
+void bgApplyAll();
+void bgAutoCheck();
 void tuneTo(int f);
 int  bleChunkLen();
 bool modeFieldActive();
@@ -256,13 +289,32 @@ void bgRestore(int x, int y, int w, int h) {
   if (y + h > 240) h = 240 - y;
   if (w <= 0 || h <= 0) return;
   static uint16_t line[320];              // 640 байт DRAM, буфер одной строки
+  const uint16_t* B = bgList[bgIndex];    // текущий фон
   tft.startWrite();
   tft.setAddrWindow(x, y, w, h);
   for (int row = 0; row < h; row++) {
-    memcpy_P(line, &bg[(uint32_t)(y + row) * 320 + x], w * 2);
+    memcpy_P(line, &B[(uint32_t)(y + row) * 320 + x], w * 2);
     tft.writePixels(line, w);
   }
   tft.endWrite();
+}
+
+/* Смена фона: полная перерисовка всех слоёв поверх нового фона */
+void bgApplyAll() {
+  bgRestore(0, 0, 320, 240);
+  drawFreq(currentFreq);
+  drawPS();
+  drawRT();
+  if (mode == MODE_LIST || mode == MODE_SCANNED) drawListCounter();
+  drawStatus();
+  clockLastHM = -1;                 // зона часов закрашена новым фоном — рисуем заново
+  drawTime();
+}
+
+void bgSelect(uint8_t idx) {
+  if (idx >= 5 || idx == bgIndex) return;
+  bgIndex = idx;
+  bgApplyAll();
 }
 
 /* Текст с тонкой тёмной окантовкой: 8 соседних позиций чёрным, затем цвет.
@@ -442,6 +494,9 @@ void tuneTo(int f) {
   if (!modeFieldActive()) drawFreq(f);
   drawPS();
   drawRT();
+  bgTuneAt = millis();          // отсчёт 5 с заново
+  bgStage3At = 0;
+  bgSelect(0);                  // вернуться на базовый bg1
 }
 
 void enterMode(ReceiverMode m) {
@@ -454,6 +509,10 @@ void enterMode(ReceiverMode m) {
   prefs.begin("fm", false);
   prefs.putUChar("mode", (uint8_t)m);
   prefs.end();
+
+  bgTuneAt = millis();
+  bgStage3At = 0;
+  bgSelect(0);                  // смена режима — базовый фон (полная перерисовка)
 
   switch (m) {
     case MODE_LIST:
@@ -541,6 +600,7 @@ void tefSetMphSuppression(bool on) {
 }
 
 void startScan() {
+  if (scanning) return;                  // скан уже идёт — не начинаем заново
   nScan = 0;
   saveScan();
   scanIndex = 0;
@@ -586,6 +646,36 @@ void scanStep() {                        // вызывать из loop(), оди
     tefTune(scanPos);
     scanNextAt = now + SCAN_SETTLE_MS;
     drawStatus();                        // прогресс scan x/50
+  }
+}
+
+/* Авто-фон по качеству приёма. Вызывать из loop() раз в 500 мс.
+   Индексы: 0 = bg_1, 1 = bg_2, 2 = bg_3, 4 = bg_5. */
+void bgAutoCheck() {
+  if (bgManual) return;                          // ручной выбор — авто не трогает
+  if (scanning || mode == MODE_VOLUME) return;   // в скане и в volume фон не меняем
+  uint32_t now   = millis();
+  uint32_t since = now - bgTuneAt;
+
+  /* Уровень < 40 — слабый приём: bg3 сразу, без ожидания */
+  if (level10Disp < BG_LVL_WEAK) {
+    bgSelect(2);
+    bgStage3At = 0;
+    return;
+  }
+
+  /* Стерео и уровень >= 50: через 5 с bg3, ещё через 10 с bg5 */
+  if (stereoShown && level10Disp >= BG_LVL_STRONG) {
+    if (since < BG_T1_MS) return;                // держим базовый bg1
+    if (bgStage3At == 0) { bgSelect(2); bgStage3At = now; return; }
+    if (now - bgStage3At >= BG_T2_MS) bgSelect(4);
+    return;
+  }
+
+  /* Моно (или стерео при 40..50 дБ): через 5 с bg2 */
+  if (since >= BG_T1_MS) {
+    bgSelect(1);
+    bgStage3At = 0;
   }
 }
 
@@ -822,6 +912,36 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
   if (s == "DEL") {
     if (mode == MODE_LIST || mode == MODE_SCANNED) deleteCurrent();
     else bleSend("ERR MODE");
+    return;
+  }
+
+  /* v111: ручной выбор фона. BG=N (0..4) — ручной режим (авто отключается),
+     BG NEXT — следующий по кругу, BG AUTO — вернуть авто-логику */
+  if (s.startsWith("BG=")) {
+    String a = s.substring(3); a.trim();
+    if (a == "NEXT") {
+      bgSelect((bgIndex + 1) % 5);
+    } else {
+      int n = a.toInt();
+      if (n < 0 || n > 4) { bleSend("ERR BG"); return; }
+      bgManual = true;              // ручной выбор отключает авто
+      bgSelect(n);
+    }
+    prefs.begin("fm", false);
+    prefs.putUChar("bg", bgIndex);
+    prefs.end();
+    bleSend("OK BG " + String(bgIndex));
+    return;
+  }
+
+  if (s == "BG?") {
+    bleSend(String("BG=") + bgIndex + (bgManual ? " MANUAL" : " AUTO"));
+    return;
+  }
+
+  if (s == "BG AUTO") {
+    bgManual = false;
+    bleSend("OK BG AUTO");
     return;
   }
 
@@ -1186,6 +1306,8 @@ void setup() {
   currentFreq = prefs.getInt("cur", currentFreq);
   mode = (ReceiverMode)prefs.getUChar("mode", (uint8_t)MODE_FREE);
   if (mode > MODE_VOLUME) mode = MODE_FREE;          // защита от мусора в NVS
+  bgIndex = prefs.getUChar("bg", 0);                 // восстановить выбранный фон
+  if (bgIndex > 4) bgIndex = 0;
   prefs.end();
 
   tefInit();
@@ -1209,14 +1331,11 @@ void setup() {
 
   rdsReset();
 
-  bgRestore(0, 0, 320, 240);          // один полный вывод фона
-  drawFreq(currentFreq);
-  drawPS();
-  drawRT();
-  if (mode == MODE_LIST || mode == MODE_SCANNED) drawListCounter();
-  drawStatus();                       // телеметрия (часы появятся, когда придёт время)
+  bgTuneAt = millis();              // старт: отсчёт авто-фона с загрузки
+  bgStage3At = 0;
+  bgApplyAll();                     // полный вывод текущего фона и всех слоёв
   bleSetup();
-  vTaskPrioritySet(NULL, 3);          // loopTask: 1 -> 3
+  vTaskPrioritySet(NULL, 3);        // loopTask: 1 -> 3
 }
 
 void loop() {
@@ -1282,6 +1401,9 @@ void loop() {
         drawListCounter();               // счётчик следит за позицией
         freqDirty = true;
         stateSaveAt = millis() + 5000;
+        bgTuneAt = millis();             // v111: новая станция — отсчёт заново
+        bgStage3At = 0;
+        if (bgIndex != 0) bgSelect(0);   // перерисовка только если ушли с bg1
         bleFreqPending = true;           // v110: частота уйдёт в приложение
         lastEncMoveMs = millis();
         Serial.printf("[list] idx=%d f=%u\n", *idx, currentFreq);
@@ -1298,6 +1420,9 @@ void loop() {
           lastTuneMs = millis();
           tefTune(currentFreq);
         }
+        bgTuneAt = millis();             // v111: новая станция — отсчёт заново
+        bgStage3At = 0;
+        if (bgIndex != 0) bgSelect(0);   // перерисовка только если ушли с bg1
         bleFreqPending = true;           // v110: частота уйдёт в приложение
         lastEncMoveMs = millis();
       }
@@ -1448,4 +1573,8 @@ void loop() {
       lastVol       = volume;
     }
   }
+
+  // --- v111: авто-смена фона по качеству приёма, раз в 500 мс ---
+  static uint32_t lastBgChk = 0;
+  if (millis() - lastBgChk > 500) { lastBgChk = millis(); bgAutoCheck(); }
 }
