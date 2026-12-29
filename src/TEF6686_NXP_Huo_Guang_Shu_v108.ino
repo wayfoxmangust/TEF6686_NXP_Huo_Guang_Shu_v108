@@ -8,6 +8,18 @@
  *  Рядом со скетчем должны лежать bg_320x240_1.h ... bg_320x240_5.h
  *  (массивы bg_320x240_N[320*240], RGB565).
  *
+ *  v120: видеоплеер. Ролики t1.vid/t2.vid (MJPEG: [4 байта длины
+ *  кадра LE][JPEG 320x240]) встраиваются в прошивку через
+ *  board_build.embed_files = src/t1.vid, src/t2.vid и читаются
+ *  прямо из flash (openFLASH) — RAM не тратится. Ролик стартует
+ *  после 60 с тишины валкодера (ролики чередуются), прерывается
+ *  любым его движением или нажатием ENC_SW, после чего bgApplyAll
+ *  возвращает обычный интерфейс. Во время ролика вся обычная
+ *  индикация скрыта (гейты if (videoActive) в draw-функциях и
+ *  bgRestore), BLE-команды и RDS работают как обычно. Плеер —
+ *  конечный автомат: videoTick() декодирует максимум один кадр
+ *  за проход loop(), BLE не блокируется.
+ *
  *  v119: логика валкодера/BLE/RDS/сканера дословно повторяет
  *  стабильную версию (v118) — без троттлинга и canvas-буферов.
  *  Отличия: убран Serial.printf из списочной ветки валкодера и
@@ -15,26 +27,6 @@
  *  печатается "[PERF] bg=.. text=.. loopMax=.. enc=.." (суммарные
  *  микросекунды bgRestore и printOutlined, худшая длительность
  *  итерации loop, число шагов валкодера за период).
- *
- *  v109: ответы OK на смену режима и на UP/DOWN в списках теперь
- *  содержат FREQ=... — приложение всегда узнаёт текущую частоту
- *  сразу, без повторного GET.
- *
- *  v110: вращение валкодера теперь пушит частоту в приложение
- *  во всех режимах (free, list, scanned): FREQ=... (в списках
- *  с LIST=x/N или SCAN=x/N). Пуш троттлирован до 5 сообщений/с
- *  при вращении + финальный пакет через 250 мс тишины, чтобы
- *  приложение получило точное конечное положение.
- *
- *  v111: сменные фоны. bg_320x240_1 — базовый. Авто-логика:
- *   - установка станции -> bg1, отсчёт 5 с заново;
- *   - стерео и уровень >= 50: через 5 с -> bg3, ещё через 10 с -> bg5;
- *   - моно (или стерео при 40..50): через 5 с -> bg2;
- *   - уровень < 40: bg3 немедленно, без ожидания;
- *   - смена режима -> bg1 немедленно.
- *  BLE: BG=N | BG NEXT | BG? | BG AUTO (ручной выбор отключает
- *  авто-переключение, BG AUTO возвращает его). Выбор сохраняется
- *  в NVS и восстанавливается при старте.
  */
 
 #include <Wire.h>
@@ -55,11 +47,24 @@
 #include "bg_320x240_4.h"
 #include "bg_320x240_5.h"
 
+#include <JPEGDEC.h>        // v120: декодер кадров роликов
+
 const uint16_t* const bgList[5] = {
   bg_1, bg_2, bg_3, bg_4, bg_5
 };
 uint8_t bgIndex  = 0;       // текущий фон: 0 = bg_1 ... 4 = bg_5
 bool    bgManual = false;   // фон задан вручную через BLE — авто-логика не трогает
+
+/* ===== v120: видеоплеер — состояние =====
+   Функции плеера — после секции валкодера (нужен encoderPos). */
+extern const uint8_t t1_vid_start[] asm("_binary_src_t1_vid_start");
+extern const uint8_t t1_vid_end[]   asm("_binary_src_t1_vid_end");
+extern const uint8_t t2_vid_start[] asm("_binary_src_t2_vid_start");
+extern const uint8_t t2_vid_end[]   asm("_binary_src_t2_vid_end");
+
+volatile bool videoActive = false;   // играет ролик: обычная индикация скрыта
+uint8_t  vidWhich = 0;               // 0 = t1, 1 = t2 — ролики чередуются
+uint32_t lastEncMoveMs = 0;          // последнее движение валкодера
 
 /* Авто-фон по качеству приёма */
 const int      BG_LVL_STRONG = 500;  // 50 дБ — стерео-ветка (уровень в 0.1 дБ)
@@ -254,6 +259,9 @@ void tuneTo(int f);
 int  bleChunkLen();
 bool modeFieldActive();
 void drawTime();
+void videoStart();   // v120
+void videoStop();
+void videoTick();
 
 const char* modeName(ReceiverMode m) {
   switch (m) {
@@ -302,8 +310,10 @@ void loadScan() {
 
 // ================= Дисплей: фон, окантовка =================
 
-/* Восстановить прямоугольник фона из flash на экран */
+/* Восстановить прямоугольник фона из flash на экран.
+   v120: во время ролика фон не трогаем — кадры рисует JPEGDraw. */
 void bgRestore(int x, int y, int w, int h) {
+  if (videoActive) return;
   if (x < 0) { w += x; x = 0; }
   if (y < 0) { h += y; y = 0; }
   if (x + w > 320) w = 320 - x;
@@ -361,6 +371,7 @@ void printOutlined(int x, int y, const char* s, uint16_t color) {
        запоминает левый край "MHz" в mhzX — к нему выравнивается
        поле stereo/mono (drawStereo вызывается в конце) --- */
 void drawFreq(int freq10kHz) {
+  if (videoActive) return;               // v120: во время ролика индикация скрыта
   bgRestore(0, 0, FREQ_W, 38);           // зона частоты: часы не задеты
   char buf[16];
   snprintf(buf, sizeof(buf), "%d.%02d", freq10kHz / 100, freq10kHz % 100);
@@ -380,6 +391,7 @@ void drawFreq(int freq10kHz) {
 
 /* --- RDS PS: голубой, size 2 --- */
 void drawPS() {
+  if (videoActive) return;               // v120
   bgRestore(PS_X - 2, PS_Y - 1, 8 * 12 + 6, 18);
   tft.setTextSize(PS_SIZE);
   tft.setTextColor(ST77XX_CYAN);
@@ -390,6 +402,7 @@ void drawPS() {
 /* --- RadioText: жёлтый с окантовкой, обрезка по ширине;
        живёт внизу, на месте бывшей статус-строки --- */
 void drawRT() {
+  if (videoActive) return;               // v120
   bgRestore(RT_X - 3, RT_Y - 3, 320 - RT_X + 6, 24);   // зачистка с запасом
   const char* p = rdsRT;
   while (*p == ' ') p++;                  // отступ от ведущих пробелов
@@ -406,6 +419,7 @@ void drawRT() {
        Пока в поле частоты показан режим — поле скрыто (mode text
        может пересечься со словом), вернётся вместе с частотой --- */
 void drawStereo() {
+  if (videoActive) return;               // v120
   if (modeFieldActive()) return;
   const char* s = stereoShown ? "ster" : "mono";
   bgRestore(mhzX - 2, 0, ST_X_RIGHT - mhzX + 4, 20);   // зачистка от края MHz до края поля
@@ -415,6 +429,7 @@ void drawStereo() {
 /* --- телеметрия столбиком под счётчиком списка: L/W/V по строке.
        Уровень и громкость — целые числа (дБ), WAM — без процента --- */
 void drawTelemetry() {
+  if (videoActive) return;               // v120
   if (scanning) return;                   // во время скана телеметрия скрыта
   int al = abs(level10Disp);
   char sL[20];
@@ -433,6 +448,7 @@ void drawTelemetry() {
 
 /* --- часы size 3, прижаты к правому краю экрана --- */
 void drawTime() {
+  if (videoActive) return;               // v120
   if (!timeValid) return;
   uint32_t e = timeEpoch + (millis() - timeBaseMs) / 1000;
   int h = (e / 3600) % 24;
@@ -451,6 +467,7 @@ void drawTime() {
 /* --- счётчик списка, левый край, y 100; зачистка 28 px — не задевает
        первую строку телеметрии на y 126 --- */
 void drawListCounter() {
+  if (videoActive) return;               // v120
   if (mode != MODE_LIST && mode != MODE_SCANNED) return;
   bgRestore(0, CNT_Y - 4, 140, 28);
   tft.setTextSize(CNT_SIZE);
@@ -461,12 +478,14 @@ void drawListCounter() {
 }
 
 void clearListCounter() {
+  if (videoActive) return;               // v120
   bgRestore(0, CNT_Y - 4, 140, 28);
 }
 
 /* Сообщение в нижнюю строку: saved/deleted — красным, скан — голубым.
    Через 2 с loop() вернёт туда RadioText. */
 void showMsg(const char* s, uint16_t color) {
+  if (videoActive) return;               // v120
   msgUntil = millis() + 2000;
   bgRestore(RT_X - 3, RT_Y - 3, 320 - RT_X + 6, 24);   // та же зона, что в drawRT
   tft.setTextSize(2);
@@ -485,6 +504,7 @@ bool modeFieldActive() {
    со словом; зона stereo выходит за x200). Через 1 с после последнего
    обновления поле вернёт частоту. */
 void showModeField() {
+  if (videoActive) return;               // v120
   bgRestore(0, 0, FREQ_W, 38);
   bgRestore(mhzX - 2, 0, ST_X_RIGHT - mhzX + 4, 20);         // скрыть stereo целиком
   char buf[34];
@@ -674,6 +694,7 @@ void scanStep() {                        // вызывать из loop(), оди
 /* Авто-фон по качеству приёма. Вызывать из loop() раз в 500 мс.
    Индексы: 0 = bg_1, 1 = bg_2, 2 = bg_3, 4 = bg_5. */
 void bgAutoCheck() {
+  if (videoActive) return;                       // v120: во время ролика фон не меняем
   if (bgManual) return;                          // ручной выбор — авто не трогает
   if (scanning || mode == MODE_VOLUME) return;   // в скане и в volume фон не меняем
   uint32_t now   = millis();
@@ -1255,6 +1276,77 @@ void encoderISR() {
   }
 }
 
+// ================= v120: видеоплеер =================
+// Ролики встроены в прошивку (board_build.embed_files) и декодируются
+// прямо из flash: openRAM не нужен, RAM не тратится. videoTick()
+// декодирует максимум один кадр за проход loop() — BLE не блокируется.
+
+JPEGDEC jpeg;
+
+const uint32_t FRAME_MS = 83;          // 12 fps
+uint32_t lastFrameMs = 0;
+const uint8_t* vidData = nullptr;
+uint32_t vidSize = 0, vidPos = 0;
+int32_t  videoStartPos = 0;            // позиция валкодера на старте ролика
+
+int JPEGDraw(JPEGDRAW *p) {
+  uint16_t *px = p->pPixels;
+  int n = p->iWidth * p->iHeight;
+  for (int i = 0; i < n; i++) {        // свап R/B под дисплей
+    uint16_t v = px[i];
+    px[i] = ((v & 0x001F) << 11) | (v & 0x07E0) | (v >> 11);
+  }
+  tft.startWrite();
+  tft.setAddrWindow(p->x, p->y, p->iWidth, p->iHeight);
+  tft.writePixels(px, n, true);        // быстрый SPI-вывод Adafruit
+  tft.endWrite();
+  return 1;
+}
+
+void videoStart() {
+  const uint8_t* d = (vidWhich == 0) ? t1_vid_start : t2_vid_start;
+  const uint8_t* e = (vidWhich == 0) ? t1_vid_end   : t2_vid_end;
+  vidWhich ^= 1;                       // следующий запуск — другой ролик
+  if (d == e || d == nullptr) return;
+  vidData = d; vidSize = (uint32_t)(e - d); vidPos = 0;
+  videoActive = true;
+  noInterrupts(); videoStartPos = encoderPos; interrupts();
+  lastFrameMs = millis() - FRAME_MS;   // первый кадр — сразу
+}
+
+void videoStop() {
+  videoActive = false;
+  bgApplyAll();                        // вернуть обычную индикацию целиком
+}
+
+// один кадр за проход loop()
+void videoTick() {
+  if (!videoActive) {
+    // минута тишины валкодера (и не идёт скан) — запускаем ролик
+    if (lastEncMoveMs && !scanning &&
+        millis() - lastEncMoveMs >= 60000UL) videoStart();
+    return;
+  }
+  // прерывание: валкодер сдвинулся с позиции старта ролика
+  int32_t pos;
+  noInterrupts(); pos = encoderPos; interrupts();
+  if (pos != videoStartPos) { videoStop(); return; }
+
+  uint32_t now = millis();
+  if (now - lastFrameMs < FRAME_MS) return;      // ещё рано за следующим кадром
+  lastFrameMs = now;
+
+  if (vidPos + 4 > vidSize) vidPos = 0;          // конец файла — зациклить
+  uint32_t len;
+  memcpy(&len, vidData + vidPos, 4);
+  vidPos += 4;
+  if (len == 0 || len > 64000) { videoStop(); return; }   // страховка от битого
+  jpeg.openFLASH((uint8_t*)(vidData + vidPos), (int)len, JPEGDraw);
+  if (jpeg.decode(0, 0, 0) != JPEG_SUCCESS) { videoStop(); return; }
+  jpeg.close();
+  vidPos += len;
+}
+
 // ================= Дисплей: цвет WAM =================
 
 uint16_t wamColor() {
@@ -1362,6 +1454,7 @@ void setup() {
   bgTuneAt = millis();              // старт: отсчёт авто-фона с загрузки
   bgStage3At = 0;
   bgApplyAll();                     // полный вывод текущего фона и всех слоёв
+  lastEncMoveMs = millis();         // v120: отсчёт минуты тишины с загрузки
   bleSetup();
   vTaskPrioritySet(NULL, 3);        // loopTask: 1 -> 3
 }
@@ -1395,6 +1488,9 @@ void loop() {
     bleExecCommand(local);
   }
 
+  // --- v120: плеер роликов — один кадр за проход, BLE не блокируется ---
+  videoTick();
+
   // --- Валкодер -> частота/громкость/список ---
   static int32_t lastPos = 0;
   static uint32_t lastTuneMs = 0;
@@ -1403,7 +1499,6 @@ void loop() {
   /* v110: состояние BLE-пуша частоты при вращении валкодера */
   static uint32_t lastFreqPushMs = 0;   // момент последнего пуша
   static bool     bleFreqPending = false;
-  static uint32_t lastEncMoveMs = 0;    // момент последнего шага валкодера
 
   int32_t pos;
   noInterrupts(); pos = encoderPos; interrupts();
@@ -1412,6 +1507,9 @@ void loop() {
   if (delta != 0) {
     noInterrupts(); lastPos = encoderPos; interrupts();
     perfEncSteps += (delta > 0) ? delta : -delta;   // v119: счёт шагов
+    lastEncMoveMs = millis();         // v120: любое движение — тишина заново
+    // движение валкодера и гасит ролик: videoTick() на следующем проходе
+    // увидит pos != videoStartPos и вызовет videoStop()
 
     if (scanning) {
       // во время скана валкодер не трогает тюнер
@@ -1436,7 +1534,6 @@ void loop() {
         bgStage3At = 0;
         if (bgIndex != 0) bgSelect(0);   // перерисовка только если ушли с bg1
         bleFreqPending = true;           // v110: частота уйдёт в приложение
-        lastEncMoveMs = millis();
       }
     } else {                             // free: свободная перестройка
       int newFreq = currentFreq + delta * STEP_100K * ENC_INVERT;
@@ -1454,7 +1551,6 @@ void loop() {
         bgStage3At = 0;
         if (bgIndex != 0) bgSelect(0);   // перерисовка только если ушли с bg1
         bleFreqPending = true;           // v110: частота уйдёт в приложение
-        lastEncMoveMs = millis();
       }
     }
   }
@@ -1499,6 +1595,7 @@ void loop() {
     if (!swStable) {                     // нажата
       swPressTime = nowBtn;
       btnHeldDone = false;
+      if (videoActive) videoStop();      // v120: касание кнопки гасит ролик
     } else {                             // отпущена
       if (!btnHeldDone && nowBtn - swPressTime <= SHORT_MAX_MS) {
         pressCount++;
