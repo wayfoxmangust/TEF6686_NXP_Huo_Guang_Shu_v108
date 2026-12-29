@@ -8,13 +8,12 @@
  *  Рядом со скетчем должны лежать bg_320x240_1.h ... bg_320x240_5.h
  *  (массивы bg_320x240_N[320*240], RGB565).
  *
- *  v119: логика валкодера/BLE/RDS/сканера дословно повторяет
- *  стабильную версию (v118) — без троттлинга и canvas-буферов.
- *  Отличия: убран Serial.printf из списочной ветки валкодера и
- *  добавлены счётчики производительности: раз в 5 с в Serial
- *  печатается "[PERF] bg=.. text=.. loopMax=.. enc=.." (суммарные
- *  микросекунды bgRestore и printOutlined, худшая длительность
- *  итерации loop, число шагов валкодера за период).
+ *  v120 (оптимизация, поведение сохранено):
+ *   - BLE-слой переведён со String на статические char-буферы —
+ *     нет фрагментации кучи при долгой работе;
+ *   - убраны счётчики производительности v119 ([PERF]);
+ *   - Serial-логи BLE/TEF под флагом DEBUG_LOG (по умолчанию выкл.);
+ *   - printOutlined: цвет окантовки задаётся один раз вне цикла.
  *
  *  v109: ответы OK на смену режима и на UP/DOWN в списках теперь
  *  содержат FREQ=... — приложение всегда узнаёт текущую частоту
@@ -54,6 +53,19 @@
 #include "bg_320x240_3.h"
 #include "bg_320x240_4.h"
 #include "bg_320x240_5.h"
+
+/* Отладочные логи по Serial. Включаются флагом сборки -D DEBUG_LOG=1.
+   По умолчанию выключены: не тратят время loop и место во flash. */
+#ifndef DEBUG_LOG
+#define DEBUG_LOG 0
+#endif
+#if DEBUG_LOG
+  #define DBG_PRINTF(...) Serial.printf(__VA_ARGS__)
+  #define DBG_PRINTLN(...) Serial.println(__VA_ARGS__)
+#else
+  #define DBG_PRINTF(...) do {} while (0)
+  #define DBG_PRINTLN(...) do {} while (0)
+#endif
 
 const uint16_t* const bgList[5] = {
   bg_1, bg_2, bg_3, bg_4, bg_5
@@ -152,12 +164,6 @@ uint16_t wam10    = 0;
 int      level10Disp = 0;          // уровень для телеметрии, 0.1 дБ
 bool     stereoShown = false;      // защёлка стерео (заполняется в loop)
 
-/* Счётчики производительности (v119): накапливаются между отчётами */
-uint32_t perfBgUs   = 0;   // микросекунды bgRestore за период
-uint32_t perfTextUs = 0;   // микросекунды printOutlined за период
-uint32_t perfLoopMax = 0;  // худшая длительность итерации loop за период, us
-uint32_t perfEncSteps = 0; // шагов валкодера за период
-uint32_t perfLastReport = 0;
 
 /* Гистерезис стерео: вход в stereo после 2 с подтверждения,
    выход в mono — после 5 с устойчивого моно */
@@ -245,7 +251,7 @@ void saveStation();
 void deleteCurrent();
 void clearList();
 void dispatchPresses(int n);
-void bleSend(const String& s);
+void bleSend(const char* s);
 void bgRestore(int x, int y, int w, int h);
 void bgSelect(uint8_t idx);
 void bgApplyAll();
@@ -311,7 +317,6 @@ void bgRestore(int x, int y, int w, int h) {
   if (w <= 0 || h <= 0) return;
   static uint16_t line[320];              // 640 байт DRAM, буфер одной строки
   const uint16_t* B = bgList[bgIndex];    // текущий фон
-  uint32_t t0 = micros();                 // v119: замер времени SPI
   tft.startWrite();
   tft.setAddrWindow(x, y, w, h);
   for (int row = 0; row < h; row++) {
@@ -319,7 +324,6 @@ void bgRestore(int x, int y, int w, int h) {
     tft.writePixels(line, w);
   }
   tft.endWrite();
-  perfBgUs += micros() - t0;
 }
 
 /* Смена фона: полная перерисовка всех слоёв поверх нового фона */
@@ -343,18 +347,16 @@ void bgSelect(uint8_t idx) {
 /* Текст с тонкой тёмной окантовкой: 8 соседних позиций чёрным, затем цвет.
    Фон текста прозрачный — не затирает картинку. */
 void printOutlined(int x, int y, const char* s, uint16_t color) {
-  uint32_t t0 = micros();                 // v119: замер времени окантовки
+  tft.setTextColor(0x0000);               // окантовка одним цветом — задаём до цикла
   for (int8_t dy = -1; dy <= 1; dy++)
     for (int8_t dx = -1; dx <= 1; dx++) {
       if (dx == 0 && dy == 0) continue;
       tft.setCursor(x + dx, y + dy);
-      tft.setTextColor(0x0000);
       tft.print(s);
     }
   tft.setCursor(x, y);
   tft.setTextColor(color);
   tft.print(s);
-  perfTextUs += micros() - t0;
 }
 
 /* --- частота size 4 + "MHz" size 2, левый верх, цвет по WAM;
@@ -727,69 +729,85 @@ int bleChunkLen() {
   return lim;
 }
 
-void bleSend(const String& s) {                   // ответ телефону (notify)
-  String out = s;
+/* Убрать ведущие/хвостовые пробелы на месте (замена String::trim) */
+static void trimInPlace(char* s) {
+  char* p = s;
+  while (*p && isspace((unsigned char)*p)) p++;
+  if (p != s) memmove(s, p, strlen(p) + 1);
+  int l = (int)strlen(s);
+  while (l > 0 && isspace((unsigned char)s[l - 1])) s[--l] = 0;
+}
+
+void bleSend(const char* s) {                     // ответ телефону (notify)
   int lim = bleChunkLen();
-  if ((int)out.length() > lim) out = out.substring(0, lim);  // не длиннее канала
+  int len = (int)strlen(s);
+  if (len > lim) len = lim;                       // не длиннее канала
   if (bleTx && bleConnected) {
-    bleTx->setValue((uint8_t*)out.c_str(), out.length());
+    bleTx->setValue((uint8_t*)s, len);
     bleTx->notify();
     delay(10);
   }
-  Serial.printf("[BLE->] %s\n", out.c_str());
+  DBG_PRINTF("[BLE->] %.*s\n", len, s);
 }
 
 void bleSendList(const char* tag, uint32_t* arr, int n) {  // список частот по запросу
-  if (!n) { bleSend(String(tag) + "=EMPTY"); return; }
-  bleSend(String(tag) + "=N:" + n);
+  char buf[80];
+  if (!n) { snprintf(buf, sizeof(buf), "%s=EMPTY", tag); bleSend(buf); return; }
+  snprintf(buf, sizeof(buf), "%s=N:%d", tag, n);
+  bleSend(buf);
   int cap = bleChunkLen();               // порция подстраивается под реальный MTU
   if (cap > 60) cap = 60;                // и не длиннее согласованного формата
-  String part = String(tag) + "=D:";
+  char part[80];
+  int plen = snprintf(part, sizeof(part), "%s=D:", tag);
   bool first = true;
   for (int i = 0; i < n; i++) {
-    String item = String(arr[i]);
-    int add = item.length() + (first ? 0 : 1);
-    if (part.length() + add > cap) {
+    char item[12];
+    int ilen = snprintf(item, sizeof(item), "%lu", (unsigned long)arr[i]);
+    int add = ilen + (first ? 0 : 1);
+    if (plen + add > cap) {
       bleSend(part);
-      part = String(tag) + "=D:";
+      plen = snprintf(part, sizeof(part), "%s=D:", tag);
       first = true;
-      add = item.length();
+      add = ilen;
     }
-    if (!first) part += ",";
-    part += item;
+    if (!first) { part[plen++] = ','; part[plen] = 0; }
+    memcpy(&part[plen], item, ilen + 1);   // копируем вместе с нулём
+    plen += ilen;
     first = false;
   }
   if (!first) bleSend(part);
-  bleSend(String(tag) + "=E");
+  snprintf(buf, sizeof(buf), "%s=E", tag);
+  bleSend(buf);
 }
 
 class BleServerCB : public BLEServerCallbacks {
   void onConnect(BLEServer*) override {
     bleConnected = true;
     blePeerMtu = 23;                     // до согласования — минимальный
-    Serial.println("[BLE] подключено");
+    DBG_PRINTLN("[BLE] подключено");
   }
   void onMtuChanged(BLEServer*, ble_gap_conn_desc*, uint16_t mtu) override {
     blePeerMtu = mtu;                    // реальный MTU после согласования
-    Serial.printf("[BLE] MTU=%u\n", (unsigned)blePeerMtu);
+    DBG_PRINTF("[BLE] MTU=%u\n", (unsigned)blePeerMtu);
   }
   void onDisconnect(BLEServer*) override {
     bleConnected = false;
     blePeerMtu = 23;
     BLEDevice::startAdvertising();
-    Serial.println("[BLE] отключено, реклама пошла");
+    DBG_PRINTLN("[BLE] отключено, реклама пошла");
   }
 };
 
 class BleRxCB : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* ch) override {
-    String v = ch->getValue();
-    if (!v.length()) return;
+    const uint8_t* data = ch->getData();
+    size_t len = ch->getLength();
+    if (!len) return;
     portENTER_CRITICAL(&bleMux);
     uint8_t next = (bleCmdHead + 1) % BLE_CMD_Q;
     if (next != bleCmdTail) {
-      size_t n = v.length() < BLE_CMD_SZ - 1 ? v.length() : BLE_CMD_SZ - 1;
-      memcpy(bleCmdQ[bleCmdHead], v.c_str(), n);
+      size_t n = len < BLE_CMD_SZ - 1 ? len : BLE_CMD_SZ - 1;
+      memcpy(bleCmdQ[bleCmdHead], data, n);
       bleCmdQ[bleCmdHead][n] = 0;
       bleCmdHead = next;
     }
@@ -807,81 +825,98 @@ static int32_t daysFromCivil(int y, int m, int d) {  // дата → дни с 1
 }
 
 void bleExecCommand(const char* raw) {            // исполняется ТОЛЬКО из loop()
-  String s = raw; s.trim(); s.toUpperCase();
-  Serial.printf("[BLE<-] %s\n", s.c_str());
+  char s[BLE_CMD_SZ];
+  strncpy(s, raw, sizeof(s) - 1);
+  s[sizeof(s) - 1] = 0;
+  trimInPlace(s);
+  for (char* p = s; *p; p++) *p = toupper((unsigned char)*p);   // команды — в верхний регистр
+  DBG_PRINTF("[BLE<-] %s\n", s);
 
-  if (s == "SCAN") {
+  if (!strcmp(s, "SCAN")) {
     if (mode != MODE_SCANNED) enterMode(MODE_SCANNED);
     if (!scanning) startScan();
     bleSend("SCAN STARTED");
     return;
   }
 
-  if (s.startsWith("MODE ")) {
-    String a = s.substring(5);
+  if (!strncmp(s, "MODE ", 5)) {
+    const char* a = s + 5;
     ReceiverMode m;
-    if      (a == "FREE") m = MODE_FREE;
-    else if (a == "LIST") m = MODE_LIST;
-    else if (a == "SCAN" || a == "SCANNED") m = MODE_SCANNED;
-    else if (a == "VOL"  || a == "VOLUME")  m = MODE_VOLUME;
-    else if (a == "0")    m = MODE_FREE;
-    else if (a == "1")    m = MODE_LIST;
-    else if (a == "2")    m = MODE_SCANNED;
-    else if (a == "3")    m = MODE_VOLUME;
+    if      (!strcmp(a, "FREE"))               m = MODE_FREE;
+    else if (!strcmp(a, "LIST"))               m = MODE_LIST;
+    else if (!strcmp(a, "SCAN") || !strcmp(a, "SCANNED")) m = MODE_SCANNED;
+    else if (!strcmp(a, "VOL")  || !strcmp(a, "VOLUME"))  m = MODE_VOLUME;
+    else if (!strcmp(a, "0"))    m = MODE_FREE;
+    else if (!strcmp(a, "1"))    m = MODE_LIST;
+    else if (!strcmp(a, "2"))    m = MODE_SCANNED;
+    else if (!strcmp(a, "3"))    m = MODE_VOLUME;
     else { bleSend("ERR MODE"); return; }
     enterMode(m);
     /* v109: частота в ответе — приложение узнаёт станцию сразу после
        входа в список, без повторного GET */
-    bleSend(String("OK ") + modeName(m) + " FREQ=" + currentFreq);
+    char b[48];
+    snprintf(b, sizeof(b), "OK %s FREQ=%d", modeName(m), currentFreq);
+    bleSend(b);
     return;
   }
 
   /* Точный префикс — "VOL?" больше не превратится в vol=0 */
-  if (s == "VOL" || s.startsWith("VOL ")) {
-    String a = s.substring(s == "VOL" ? 3 : 4); a.trim();
-    if (a.length()) {
-      if (a[0] == '+' || a[0] == '-') tefSetVolume(volume + a.toInt());
-      else                            tefSetVolume(a.toInt());
+  if (!strcmp(s, "VOL") || !strncmp(s, "VOL ", 4)) {
+    const char* a = s + (strcmp(s, "VOL") == 0 ? 3 : 4);
+    while (*a == ' ') a++;                       // trim ведущих пробелов
+    if (*a) {
+      if (*a == '+' || *a == '-') tefSetVolume(volume + atoi(a));
+      else                        tefSetVolume(atoi(a));
     }
-    bleSend(String("VOL ") + volume);
+    char b[24];
+    snprintf(b, sizeof(b), "VOL %d", volume);
+    bleSend(b);
     return;
   }
 
-  if (s.startsWith("MP=")) {
-    String a = s.substring(3);
-    if      (a == "ON")  tefSetMphSuppression(true);
-    else if (a == "OFF") tefSetMphSuppression(false);
+  if (!strncmp(s, "MP=", 3)) {
+    const char* a = s + 3;
+    if      (!strcmp(a, "ON"))  tefSetMphSuppression(true);
+    else if (!strcmp(a, "OFF")) tefSetMphSuppression(false);
     else { bleSend("ERR MP"); return; }
-    bleSend(String("OK MP ") + (mphSuppression ? "ON" : "OFF"));
+    char b[16];
+    snprintf(b, sizeof(b), "OK MP %s", mphSuppression ? "ON" : "OFF");
+    bleSend(b);
     return;
   }
 
-  if (s == "MP?") {
-    bleSend(String("MP=") + (mphSuppression ? "ON" : "OFF"));
+  if (!strcmp(s, "MP?")) {
+    char b[12];
+    snprintf(b, sizeof(b), "MP=%s", mphSuppression ? "ON" : "OFF");
+    bleSend(b);
     return;
   }
 
-  if (s == "WAM?") {
+  if (!strcmp(s, "WAM?")) {
     uint16_t q[7];
     if (!tefRead(MOD_FM, 128, q, 7)) { bleSend("ERR WAM"); return; }
     int wamq = q[3];                               // 0..1000, шаг 0.1%
-    String st = (wamq >= WAM_ACTIVE_TH) ? "ON" : "OFF";
-    bleSend(String("WAM=") + st + " VAL=" + (wamq / 10) + "." + (wamq % 10));
+    const char* st = (wamq >= WAM_ACTIVE_TH) ? "ON" : "OFF";
+    char b[32];
+    snprintf(b, sizeof(b), "WAM=%s VAL=%d.%d", st, wamq / 10, wamq % 10);
+    bleSend(b);
     return;
   }
 
-  if (s.startsWith("FREQ ")) {
-    int f = s.substring(5).toInt();
+  if (!strncmp(s, "FREQ ", 5)) {
+    int f = atoi(s + 5);
     if (f < FREQ_MIN || f > FREQ_MAX) { bleSend("ERR FREQ"); return; }
     if (mode != MODE_FREE) enterMode(MODE_FREE);
     tuneTo(f);
     stateSaveAt = millis() + 5000;
-    bleSend(String("OK FREQ ") + f);
+    char b[24];
+    snprintf(b, sizeof(b), "OK FREQ %d", f);
+    bleSend(b);
     return;
   }
 
-  if (s.startsWith("GOTO ")) {                     // тап по станции из приложения
-    int f = s.substring(5).toInt();
+  if (!strncmp(s, "GOTO ", 5)) {                   // тап по станции из приложения
+    int f = atoi(s + 5);
     if (f < FREQ_MIN || f > FREQ_MAX) { bleSend("ERR FREQ"); return; }
     if (scanning) { bleSend("BUSY SCAN"); return; }
     if (mode == MODE_LIST || mode == MODE_SCANNED) {
@@ -892,16 +927,20 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     }
     tuneTo(f);
     stateSaveAt = millis() + 5000;
-    bleSend(String("OK GOTO ") + f);
+    char b[24];
+    snprintf(b, sizeof(b), "OK GOTO %d", f);
+    bleSend(b);
     return;
   }
 
-  if (s == "UP" || s == "DOWN") {
-    int d = (s == "UP") ? 1 : -1;
+  if (!strcmp(s, "UP") || !strcmp(s, "DOWN")) {
+    int d = (s[0] == 'U') ? 1 : -1;
     if (scanning) { bleSend("BUSY SCAN"); return; }
     if (mode == MODE_VOLUME) {
       tefSetVolume(volume + d * VOL_STEP);
-      bleSend(String("VOL ") + volume);
+      char b[24];
+      snprintf(b, sizeof(b), "VOL %d", volume);
+      bleSend(b);
     } else if (mode == MODE_LIST || mode == MODE_SCANNED) {
       int* idx = curIdx(); int n = *curN();
       if (!n) { bleSend("LIST EMPTY"); return; }
@@ -912,26 +951,32 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
       drawListCounter();
       /* v109: частота в ответе — приложение позиционирует курсор
          по списку сразу, не дожидаясь ответа на GET */
-      bleSend(String("OK ") + modeName(mode) + " " + (*idx + 1) + "/" + n
-              + " FREQ=" + currentFreq);
+      char b[48];
+      snprintf(b, sizeof(b), "OK %s %d/%d FREQ=%d",
+               modeName(mode), *idx + 1, n, currentFreq);
+      bleSend(b);
     } else {
       int nf = currentFreq + d * STEP_100K;
       if (nf < FREQ_MIN) nf = FREQ_MIN;
       if (nf > FREQ_MAX) nf = FREQ_MAX;
       tuneTo(nf);
       stateSaveAt = millis() + 5000;
-      bleSend(String("OK FREQ ") + currentFreq);
+      char b[24];
+      snprintf(b, sizeof(b), "OK FREQ %d", currentFreq);
+      bleSend(b);
     }
     return;
   }
 
-  if (s == "SAVE") {                               // сохранение из любого режима
+  if (!strcmp(s, "SAVE")) {                        // сохранение из любого режима
     saveStation();
-    bleSend(String("LIST=") + nStations);
+    char b[16];
+    snprintf(b, sizeof(b), "LIST=%d", nStations);
+    bleSend(b);
     return;
   }
 
-  if (s == "DEL") {
+  if (!strcmp(s, "DEL")) {
     if (mode == MODE_LIST || mode == MODE_SCANNED) deleteCurrent();
     else bleSend("ERR MODE");
     return;
@@ -939,12 +984,13 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
 
   /* v111: ручной выбор фона. BG=N (0..4) — ручной режим (авто отключается),
      BG NEXT — следующий по кругу, BG AUTO — вернуть авто-логику */
-  if (s.startsWith("BG=")) {
-    String a = s.substring(3); a.trim();
-    if (a == "NEXT") {
+  if (!strncmp(s, "BG=", 3)) {
+    const char* a = s + 3;
+    while (*a == ' ') a++;
+    if (!strcmp(a, "NEXT")) {
       bgSelect((bgIndex + 1) % 5);
     } else {
-      int n = a.toInt();
+      int n = atoi(a);
       if (n < 0 || n > 4) { bleSend("ERR BG"); return; }
       bgManual = true;              // ручной выбор отключает авто
       bgSelect(n);
@@ -952,16 +998,20 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     prefs.begin("fm", false);
     prefs.putUChar("bg", bgIndex);
     prefs.end();
-    bleSend("OK BG " + String(bgIndex));
+    char b[16];
+    snprintf(b, sizeof(b), "OK BG %d", bgIndex);
+    bleSend(b);
     return;
   }
 
-  if (s == "BG?") {
-    bleSend(String("BG=") + bgIndex + (bgManual ? " MANUAL" : " AUTO"));
+  if (!strcmp(s, "BG?")) {
+    char b[20];
+    snprintf(b, sizeof(b), "BG=%d%s", bgIndex, bgManual ? " MANUAL" : " AUTO");
+    bleSend(b);
     return;
   }
 
-  if (s == "BG AUTO") {
+  if (!strcmp(s, "BG AUTO")) {
     bgManual = false;
     bleSend("OK BG AUTO");
     return;
@@ -969,22 +1019,23 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
 
   /* Ответы GET: длинные пакеты при узком канале разбиваются на короткие,
      токен-парсер понимает оба варианта. */
-  if (s == "GET") {
+  if (!strcmp(s, "GET")) {
     int lim = bleChunkLen();
-    String p1 = String("MODE=") + modeName(mode) + " FREQ=" + currentFreq;
-    String p2 = String("VOL=") + volume + " LIST=" + nStations + " SCAN=" + nScan;
-    if ((int)p1.length() <= lim) bleSend(p1);
-    else { bleSend(String("MODE=") + modeName(mode));
-           bleSend(String("FREQ=") + currentFreq); }
-    if ((int)p2.length() <= lim) bleSend(p2);
-    else { bleSend(String("VOL=") + volume + " LIST=" + nStations);
-           bleSend(String("SCAN=") + nScan); }
+    char p1[64], p2[64], t[32];
+    snprintf(p1, sizeof(p1), "MODE=%s FREQ=%d", modeName(mode), currentFreq);
+    snprintf(p2, sizeof(p2), "VOL=%d LIST=%d SCAN=%d", volume, nStations, nScan);
+    if ((int)strlen(p1) <= lim) bleSend(p1);
+    else { snprintf(t, sizeof(t), "MODE=%s", modeName(mode)); bleSend(t);
+           snprintf(t, sizeof(t), "FREQ=%d", currentFreq); bleSend(t); }
+    if ((int)strlen(p2) <= lim) bleSend(p2);
+    else { snprintf(t, sizeof(t), "VOL=%d LIST=%d", volume, nStations); bleSend(t);
+           snprintf(t, sizeof(t), "SCAN=%d", nScan); bleSend(t); }
     return;
   }
 
-  if (s.startsWith("TIME=")) {              // TIME=YYYY-MM-DD HH:MM:SS (местное)
+  if (!strncmp(s, "TIME=", 5)) {              // TIME=YYYY-MM-DD HH:MM:SS (местное)
     int y, mo, d, h, mi, se;
-    if (sscanf(s.substring(5).c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) == 6
+    if (sscanf(s + 5, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) == 6
         && y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31
         && h <= 23 && mi <= 59 && se <= 59) {
       int64_t days = daysFromCivil(y, mo, d);
@@ -999,27 +1050,29 @@ void bleExecCommand(const char* raw) {            // исполняется ТО
     return;
   }
 
-  if (s == "RDS?") {
-    String ps;
-    for (int i = 0; i < 8; i++) ps += rdsPS[i];
-    ps.trim();
-    String rt(rdsRT); rt.trim();
-    bleSend("RDS=NAME=" + ps + "|TEXT=" + rt);
+  if (!strcmp(s, "RDS?")) {
+    char ps[9];
+    memcpy(ps, rdsPS, 8); ps[8] = 0; trimInPlace(ps);
+    char rt[65];
+    strncpy(rt, rdsRT, 64); rt[64] = 0; trimInPlace(rt);
+    char b[96];
+    snprintf(b, sizeof(b), "RDS=NAME=%s|TEXT=%s", ps, rt);
+    bleSend(b);
     return;
   }
 
-  if (s == "LIST?") {
+  if (!strcmp(s, "LIST?")) {
     bleSendList("LIST", stations, nStations);
     return;
   }
 
-  if (s == "SCAN?") {
+  if (!strcmp(s, "SCAN?")) {
     if (!scanning) bleSend("SCAN IDLE");     // скан не идёт — список финален
     bleSendList("SCAN", scanStations, nScan);
     return;
   }
 
-  if (s == "LISTS?") {
+  if (!strcmp(s, "LISTS?")) {
     bleSendList("LIST", stations, nStations);
     bleSendList("SCAN", scanStations, nScan);
     return;
@@ -1050,7 +1103,7 @@ void bleSetup() {
   adv->addServiceUUID(BLE_SVC_UUID);
   adv->setScanResponse(true);
   BLEDevice::startAdvertising();
-  Serial.println("[BLE] реклама: " BLE_NAME);
+  DBG_PRINTLN("[BLE] реклама: " BLE_NAME);
 }
 
 /* ================= RDS ================= */
@@ -1195,7 +1248,7 @@ void waitStatus(uint16_t want, const char *label) {
     if (opStatus() == want) return;
     delay(10);
   }
-  Serial.printf("[TEF] статус %u не дождались (%s)\n", want, label);
+  DBG_PRINTF("[TEF] статус %u не дождались (%s)\n", want, label);
 }
 
 void tefTune(int freq10kHz) {
@@ -1210,7 +1263,7 @@ void tefInit() {
     Wire.beginTransmission(TEF_ADDR);
     if (Wire.endTransmission() == 0) { present = true; break; }
   }
-  if (!present) { Serial.println("[FAIL] TEF6686 нет на шине"); while (1) delay(1000); }
+  if (!present) { DBG_PRINTLN("[FAIL] TEF6686 нет на шине"); while (1) delay(1000); }
 
   Wire.beginTransmission(TEF_ADDR);
   Wire.write(0x14); Wire.write(0x00); Wire.write(0x01);
@@ -1284,16 +1337,26 @@ void updateRdsDisplay() {
   static uint32_t lastRdsPush = 0;
   if (bleConnected && millis() - lastRdsPush > 1000 && (psDirty || rtDirty)) {
     lastRdsPush = millis();
-    String ps; for (int i = 0; i < 8; i++) ps += rdsPS[i]; ps.trim();
-    String rt(rdsRT); rt.trim();
-    String line = "RDS=NAME=" + ps + "|TEXT=" + rt;
+    char ps[9];
+    memcpy(ps, rdsPS, 8); ps[8] = 0; trimInPlace(ps);
+    char rt[65];
+    strncpy(rt, rdsRT, 64); rt[64] = 0; trimInPlace(rt);
+    char line[96];
+    snprintf(line, sizeof(line), "RDS=NAME=%s|TEXT=%s", ps, rt);
     int lim = bleChunkLen();
-    if ((int)line.length() > lim) {              // не влезает в один notify:
-      String head = "RDS=NAME=" + ps + "|TEXT="; // ужимаем TEXT, имя не режем
-      if ((int)head.length() < lim)
-        line = head + rt.substring(0, lim - head.length());
-      else
-        line = "RDS=NAME=" + ps;                 // канал совсем узкий — только имя
+    if ((int)strlen(line) > lim) {               // не влезает в один notify:
+      char head[32];
+      snprintf(head, sizeof(head), "RDS=NAME=%s|TEXT=", ps); // ужимаем TEXT, имя не режем
+      int hl = (int)strlen(head);
+      if (hl < lim) {
+        int keep = lim - hl;
+        if (keep > (int)strlen(rt)) keep = (int)strlen(rt);
+        memcpy(line, head, hl);
+        memcpy(line + hl, rt, keep);
+        line[hl + keep] = 0;
+      } else {
+        snprintf(line, sizeof(line), "RDS=NAME=%s", ps);      // канал узкий — только имя
+      }
     }
     bleSend(line);
   }
@@ -1367,8 +1430,6 @@ void setup() {
 }
 
 void loop() {
-  uint32_t itStart = micros();      // v119: замер длительности итерации
-
   // --- Отложенная запись частоты в NVS (безопасно к переполнению millis) ---
   if (stateSaveAt && (int32_t)(millis() - stateSaveAt) >= 0) {
     stateSaveAt = 0;
@@ -1411,7 +1472,6 @@ void loop() {
 
   if (delta != 0) {
     noInterrupts(); lastPos = encoderPos; interrupts();
-    perfEncSteps += (delta > 0) ? delta : -delta;   // v119: счёт шагов
 
     if (scanning) {
       // во время скана валкодер не трогает тюнер
@@ -1468,12 +1528,14 @@ void loop() {
     if (canPush) {
       bleFreqPending = false;
       lastFreqPushMs = millis();
+      char b[48];
       if (mode == MODE_LIST || mode == MODE_SCANNED) {
-        bleSend(String("FREQ=") + currentFreq + " " +
-                (mode == MODE_LIST ? "LIST=" : "SCAN=") +
-                (*curIdx() + 1) + "/" + *curN());
+        snprintf(b, sizeof(b), "FREQ=%d %s%d/%d", currentFreq,
+                 (mode == MODE_LIST ? "LIST=" : "SCAN="), *curIdx() + 1, *curN());
+        bleSend(b);
       } else if (mode != MODE_VOLUME) {
-        bleSend(String("FREQ=") + currentFreq);
+        snprintf(b, sizeof(b), "FREQ=%d", currentFreq);
+        bleSend(b);
       }
     }
   }
@@ -1609,19 +1671,4 @@ void loop() {
   static uint32_t lastBgChk = 0;
   if (millis() - lastBgChk > 500) { lastBgChk = millis(); bgAutoCheck(); }
 
-  // --- v119: отчёт производительности раз в 5 с ---
-  if (millis() - perfLastReport > 5000) {
-    perfLastReport = millis();
-    Serial.printf("[PERF] bg=%lu text=%lu loopMax=%lu enc=%lu\n",
-                  (unsigned long)perfBgUs, (unsigned long)perfTextUs,
-                  (unsigned long)perfLoopMax, (unsigned long)perfEncSteps);
-    perfBgUs = 0;
-    perfTextUs = 0;
-    perfLoopMax = 0;
-    perfEncSteps = 0;
-  }
-
-  // --- v119: худшая длительность итерации loop за период ---
-  uint32_t itDur = micros() - itStart;
-  if (itDur > perfLoopMax) perfLoopMax = itDur;
 }
